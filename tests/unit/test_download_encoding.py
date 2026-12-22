@@ -517,6 +517,43 @@ def test_reset_adopts_the_content_length_of_the_new_response(server, tmp_path, a
     assert len(server.received) == 2
 
 
+@pytest.mark.parametrize("drop_after", [0, 1000], ids=["before-first-byte", "chunked"])
+def test_restart_without_a_range_adopts_the_codec_and_length_of_the_new_response(server, tmp_path, drop_after):
+    """No byte was received, or no total is known: the restart is a fresh body, not a resume."""
+    compressed = encode(BODY, encoding.GZIP)
+    server.spec = Spec(
+        compressed,
+        content_encoding="gzip",
+        content_length=bool(drop_after == 0),
+        drop_after=drop_after,
+        restart_payload=BODY,
+        restart_content_encoding=None,
+    )
+
+    output_file = str(tmp_path / "result.covjson")
+    manager()._download_to_file(get(server), output_file, append=False)
+
+    assert Path(output_file).read_bytes() == BODY
+    assert len(server.received) == 2
+    assert "range" not in server.received[1]
+
+
+def test_restart_that_changes_the_codec_cannot_extend_a_file_saved_as_received(server, tmp_path):
+    compressed = encode(BODY, encoding.GZIP)
+    server.spec = Spec(
+        compressed,
+        content_encoding="gzip",
+        content_length=False,
+        drop_after=1000,
+        restart_payload=BODY,
+        restart_content_encoding=None,
+    )
+
+    output_file = str(tmp_path / "result.covjson")
+    with pytest.raises(helpers.PolytopeError, match="now served as identity instead of gzip"):
+        manager()._download_to_file(get(server), output_file, append=False, decompress=False)
+
+
 @pytest.mark.parametrize("codec", CODECS)
 def test_206_that_starts_elsewhere_is_treated_as_a_reset(server, tmp_path, codec, monkeypatch):
     """A 206 that carries the whole object is not a continuation of the data."""

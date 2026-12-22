@@ -661,9 +661,6 @@ class RequestManager:
                 else:
                     headers.pop("Range", None)
                     self._logger.warning("Restarting the download from the beginning")
-                    decoder, received_bytes, decoded_written = self._restart_download(
-                        output_handler, pbar, base_size, codec, decompress, content_length
-                    )
 
                 response, _ = helpers.try_request(
                     method,
@@ -677,17 +674,29 @@ class RequestManager:
                     result_body=True,
                 )
 
-                if resuming and not self._range_honoured(response, received_bytes, content_length):
+                resumed = resuming and self._range_honoured(response, received_bytes, content_length)
+                if resuming and not resumed:
                     self._logger.warning(
                         "The server did not continue the data where the Range asked it to; "
                         + "discarding the %s byte(s) already written" % decoded_written
                     )
-                    codec = encoding.content_encoding_codec(
-                        response.headers.get("Content-Encoding"), situation=situation
-                    )
+                if not resumed:
                     # The decoder is rebuilt for the body that is being served
                     # now, and so is the total it is measured against: this
-                    # response may be longer or shorter than the first one.
+                    # response may be longer, shorter or encoded differently
+                    # than the one that was interrupted.
+                    new_codec = encoding.content_encoding_codec(
+                        response.headers.get("Content-Encoding"), situation=situation
+                    )
+                    if not decompress and new_codec != codec:
+                        e = helpers.PolytopeError(situation)
+                        e.description = (
+                            "Download failed: the result is now served as %s instead of %s, " % (new_codec, codec)
+                            + "which the file being saved as received no longer matches; "
+                            + "download it again"
+                        )
+                        raise e
+                    codec = new_codec
                     content_length = self._content_length(response)
                     decoder, received_bytes, decoded_written = self._restart_download(
                         output_handler, pbar, base_size, codec, decompress, content_length
