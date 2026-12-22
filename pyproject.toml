@@ -18,7 +18,7 @@ dependencies = [
   # several members. These two together give every supported interpreter a zstd
   # decoder, for results and for every other response alike.
   "urllib3>=2.8.1",
-  "backports.zstd; python_version < \"3.14\"",
+  "backports.zstd>=1.0.0; python_version < \"3.14\"",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",

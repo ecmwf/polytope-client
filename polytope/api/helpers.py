@@ -262,6 +262,13 @@ RESULT_CONTENT_TYPES = frozenset(RESULT_FILE_EXTENSIONS) | {"application/octet-s
 DEFAULT_ACCEPT_ENCODING = "gzip"
 
 
+def media_type(content_type):
+    """The media type of a Content-Type header, without its parameters, or None when it is absent."""
+    if not content_type:
+        return None
+    return content_type.split(";", 1)[0].strip().lower()
+
+
 def user_agent():
     return "polytope-client/%s python-requests/%s" % (__version__, requests.__version__)
 
@@ -379,7 +386,7 @@ def normalize_compression(value):
     """Validate and canonicalise the 'compression' configuration item."""
     from . import encoding
 
-    normalized = str(value).strip().lower()
+    normalized = None if value is None else str(value).strip().lower()
     if normalized not in encoding.COMPRESSION_OPTIONS:
         raise ValueError(
             "Invalid compression value '%s'. Valid values are: %s" % (value, ", ".join(encoding.COMPRESSION_OPTIONS))
@@ -637,7 +644,7 @@ def process_response(response, situation, url, method, stream, request_content, 
     response_type_str = response_types_str.get(response_type, "INVALID RESPONSE CODE")
     response_title = response_type_str + " (" + str(response.status_code) + ")"
 
-    content_type = response.headers.get("Content-Type")
+    content_type = media_type(response.headers.get("Content-Type"))
     # The body of a result is left unread here: reading it would
     # buffer (and decode) the whole download, and the streaming downloader would
     # find nothing left to read. The caller says so for the requests it makes to

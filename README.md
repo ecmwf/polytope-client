@@ -148,7 +148,7 @@ A Polytope server may compress a result and serve it with a `Content-Encoding`. 
 | `compression` | `auto`, `none`, `gzip`, `zstd` | `auto` | Codec advertised to the server. `auto` offers `zstd, gzip`, the codecs this client can decode, and falls back to `gzip` alone when the installed `urllib3` has no zstd decoder. `none` asks for uncompressed data. The codec a result is stored with is settled when the request is submitted, and an asynchronous `Result` remembers it so that its `download()` asks for the same one. |
 | `decompress` | `True`, `False` | `True` | Whether to decompress the result while downloading it. With `False` the compressed stream is saved as received and the suffix of the codec the server used (`.gz` or `.zst`) is appended to the output file name; a result that was not compressed keeps the name asked for. |
 
-A boolean option set through the environment or the configuration accepts `true`, `1`, `false` and `0`, in any case, and refuses anything else, such as `yes`, instead of reading it as `False`.
+A boolean option set through the environment, `set_config` or a call accepts `true`, `1`, `false` and `0`, in any case, and refuses anything else, such as `yes`, instead of reading it as `False`. In the configuration file, write a YAML boolean.
 
 A result must be a clean stream: bytes after the end of a gzip or zstd stream make the download fail instead of being ignored.
 
@@ -170,7 +170,7 @@ decompress: true
 ```bash
 export POLYTOPE_COMPRESSION=zstd
 export POLYTOPE_DECOMPRESS=False
-polytope retrieve mars request.yaml output.grib --compression gzip --no-decompress  # writes output.grib.gz
+polytope retrieve mars request.yaml output.covjson --compression gzip --no-decompress  # writes output.covjson.gz
 ```
 
 zstd needs nothing installed by hand: `urllib3 >= 2.8.1` and `backports.zstd` (on Python before 3.14, which has `compression.zstd` in the standard library) are dependencies of this client, so every supported installation can decode zstd and `auto` advertises `zstd, gzip`.

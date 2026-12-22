@@ -111,6 +111,8 @@ class Spec:
         range_status=None,
         drop_always=False,
         range_total=None,
+        omit_content_range=False,
+        always_partial=False,
     ):
         self.payload = payload
         self.content_encoding = content_encoding
@@ -143,6 +145,10 @@ class Spec:
         self.drop_always = drop_always
         #: Total reported in the Content-Range of a 206, instead of the real one.
         self.range_total = range_total
+        #: Leave the Content-Range out of a 206.
+        self.omit_content_range = omit_content_range
+        #: Answer every request with a 206 of the second part, Range or not.
+        self.always_partial = always_partial
 
 
 class RecordingServer(ThreadingHTTPServer):
@@ -204,7 +210,10 @@ class Handler(BaseHTTPRequestHandler):
         start = 0
         partial = False
         requested_range = self.headers.get("Range")
-        if requested_range and spec.honour_range:
+        if spec.always_partial:
+            start = len(payload) // 3
+            partial = True
+        elif requested_range and spec.honour_range:
             start = 0 if spec.misplaced_range else _range_start(requested_range)
             partial = True
         body = payload[start:]
@@ -218,7 +227,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             if spec.duplicate_content_length:
                 self.send_header("Content-Length", str(len(body)))
-            if partial:
+            if partial and not spec.omit_content_range:
                 self.send_header(
                     "Content-Range",
                     "bytes %d-%d/%d" % (start, len(payload) - 1, spec.range_total or len(payload)),
@@ -592,11 +601,12 @@ def test_206_that_starts_elsewhere_is_treated_as_a_reset(server, tmp_path, codec
 @pytest.mark.parametrize(
     "header,expected",
     [
-        ("bytes 10-19/20", (10, 20)),
-        (" bytes 0-0/1 ", (0, 1)),
-        ("bytes 10-19/*", (10, None)),
-        ("BYTES 5-9/20", (5, 20)),
-        ("bytes 10-19", (10, None)),
+        ("bytes 10-19/20", (10, 19, 20)),
+        (" bytes 0-0/1 ", (0, 0, 1)),
+        ("bytes 10-19/*", (10, 19, None)),
+        ("BYTES 5-9/20", (5, 9, 20)),
+        ("bytes 10-19", (10, 19, None)),
+        ("bytes 10-/20", (10, None, 20)),
         (None, None),
         ("", None),
         ("items 10-19/20", None),
@@ -687,14 +697,65 @@ def test_download_gives_up_after_the_maximum_attempts(server, tmp_path):
     assert len(server.received) == 3
 
 
-def test_resume_whose_content_range_total_disagrees_is_not_a_continuation(server, tmp_path):
-    """The object changed between the attempts: the bytes already written are no use."""
-    payload = encode(BODY, encoding.GZIP)
-    server.spec = Spec(payload, content_encoding="gzip", drop_after=len(payload) // 3, range_total=len(payload) + 1)
+@pytest.mark.parametrize("codec", CODECS)
+@pytest.mark.parametrize(
+    "spec_options",
+    [{"range_total": "longer"}, {"omit_content_range": True}, {"range_status": 416}],
+    ids=["total-disagrees", "no-content-range", "416"],
+)
+@pytest.mark.parametrize("decompress", [True, False])
+def test_resume_that_is_not_a_continuation_asks_for_the_whole_result_again(
+    server, tmp_path, codec, spec_options, decompress
+):
+    """A part of the object is never taken for the whole of it, whatever the codec or decoder."""
+    skip_unless_available(codec)
+    payload = encode(BODY, codec)
+    if spec_options.get("range_total") == "longer":
+        spec_options = {"range_total": len(payload) + 1}
+    server.spec = Spec(
+        payload,
+        content_encoding=None if codec == encoding.IDENTITY else codec,
+        drop_after=len(payload) // 3,
+        **spec_options,
+    )
 
     output_file = str(tmp_path / "result.covjson")
-    with pytest.raises(helpers.PolytopeError):
+    result = manager()._download_to_file(get(server), output_file, append=False, decompress=decompress)
+
+    expected = BODY if decompress or codec == encoding.IDENTITY else payload
+    assert saved_file(result).read_bytes() == expected
+    assert [request.get("range") for request in server.received[1:]] == ["bytes=%d-" % (len(payload) // 3), None]
+
+
+def test_partial_content_answering_a_request_without_range_is_refused(server, tmp_path):
+    server.spec = Spec(BODY, drop_after=len(BODY) // 3, range_total=len(BODY) + 1, always_partial=True)
+
+    output_file = str(tmp_path / "result.covjson")
+    with pytest.raises(helpers.PolytopeError, match="with a part of it"):
         manager()._download_to_file(get(server), output_file, append=False)
+
+
+def test_decompress_given_as_text_is_validated():
+    assert manager()._decompress_option("False") is False
+    assert manager()._decompress_option("1") is True
+    with pytest.raises(ValueError):
+        manager()._decompress_option("maybe")
+
+
+def test_set_config_refuses_none_as_a_compression(tmp_path):
+    client = Client(config_path=tmp_path / "config")
+
+    with pytest.raises(ValueError):
+        client.set_config("compression", None)
+
+
+def test_media_type_parameters_do_not_change_how_a_result_is_saved(server, tmp_path, monkeypatch):
+    server.spec = Spec(BODY, content_type="application/vnd.ecmwf.tensogram; charset=binary")
+    monkeypatch.chdir(tmp_path)
+
+    result = manager()._download(get(server), None, False, request_id="req-1")
+
+    assert os.path.basename(result) == "req-1.tgm"
 
 
 @pytest.mark.parametrize("trailer", [b"\0" * 4, b"\n", b"junk"])

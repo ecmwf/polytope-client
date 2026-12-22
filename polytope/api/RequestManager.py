@@ -74,7 +74,7 @@ class RequestManager:
     def _decompress_option(self, decompress=None):
         if decompress is None:
             decompress = self.config.get().get("decompress", True)
-        return bool(decompress)
+        return helpers.normalize_boolean("decompress", decompress)
 
     # GET /api/v1/requests
     # GET /api/v1/requests/<collection_id>
@@ -664,17 +664,7 @@ class RequestManager:
                     headers.pop("Range", None)
                     self._logger.warning("Restarting the download from the beginning")
 
-                response, _ = helpers.try_request(
-                    method,
-                    situation=situation,
-                    expected=[requests.codes.ok, requests.codes.partial_content],
-                    logger=self._logger,
-                    stream=True,
-                    url=url,
-                    headers=headers,
-                    skip_tls=self.config.get()["skip_tls"],
-                    result_body=True,
-                )
+                response = self._request_result(method, situation, url, headers, resuming)
 
                 resumed = resuming and self._range_honoured(response, received_bytes, content_length)
                 if resuming and not resumed:
@@ -682,6 +672,20 @@ class RequestManager:
                         "The server did not continue the data where the Range asked it to; "
                         + "discarding the %s byte(s) already written" % decoded_written
                     )
+                if not resumed and not self._is_whole_body(response):
+                    # Only a part of the object came back: it is no use as the
+                    # new start of the file, so ask for the whole object.
+                    response.close()
+                    headers.pop("Range", None)
+                    self._logger.warning("Requesting the whole result again, without a Range")
+                    response = self._request_result(method, situation, url, headers, False)
+                    if not self._is_whole_body(response):
+                        response.close()
+                        e = helpers.PolytopeError(situation)
+                        e.description = (
+                            "Download failed: the server answers a request for the whole result with a part of it"
+                        )
+                        raise e
                 if not resumed:
                     # The decoder is rebuilt for the body that is being served
                     # now, and so is the total it is measured against: this
@@ -746,6 +750,38 @@ class RequestManager:
             return None
         return length
 
+    def _request_result(self, method, situation, url, headers, resuming):
+        try:
+            response, _ = helpers.try_request(
+                method,
+                situation=situation,
+                expected=[requests.codes.ok, requests.codes.partial_content],
+                logger=self._logger,
+                stream=True,
+                url=url,
+                headers=headers,
+                skip_tls=self.config.get()["skip_tls"],
+                result_body=True,
+            )
+        except helpers.HTTPResponseError as error:
+            # The object became shorter than the offset asked for.
+            if resuming and error.response.status_code == requests.codes.requested_range_not_satisfiable:
+                return error.response
+            raise
+        return response
+
+    def _is_whole_body(self, response):
+        """Whether a response carries the entire object, rather than a part of it."""
+        if response.status_code == requests.codes.ok:
+            return True
+        if response.status_code != requests.codes.partial_content:
+            return False
+        parsed = self._parse_content_range(response.headers.get("Content-Range"))
+        if parsed is None:
+            return False
+        start, end, total = parsed
+        return start == 0 and end is not None and total is not None and end + 1 == total
+
     def _range_honoured(self, response, received_bytes, content_length):
         """Whether a response continues the download at the byte asked for.
 
@@ -770,7 +806,7 @@ class RequestManager:
                 + "Content-Range (%s)" % ("absent" if header is None else header)
             )
             return False
-        start, total = parsed
+        start, _, total = parsed
         if start != received_bytes:
             self._logger.warning(
                 "The server answered the Range request at byte %s with the bytes from %s" % (received_bytes, start)
@@ -786,10 +822,10 @@ class RequestManager:
 
     @staticmethod
     def _parse_content_range(value):
-        """Read a 'bytes <start>-<end>/<total>' header as (start, total).
+        """Read a 'bytes <start>-<end>/<total>' header as (start, end, total).
 
-        'total' is None when the server does not state it ('*'), and the whole
-        result is None when the header is absent or cannot be read.
+        'end' and 'total' are None when the header does not state them ('*'),
+        and the whole result is None when the header is absent or cannot be read.
         """
         if not value:
             return None
@@ -797,17 +833,21 @@ class RequestManager:
         if not text.lower().startswith("bytes"):
             return None
         span, _, total_text = text[len("bytes") :].strip().partition("/")
+        first, _, last = span.partition("-")
         try:
-            start = int(span.split("-")[0].strip())
+            start = int(first.strip())
         except ValueError:
             return None
-        total_text = total_text.strip()
-        if not total_text or total_text == "*":
-            return start, None
         try:
-            return start, int(total_text)
+            end = int(last.strip())
         except ValueError:
-            return start, None
+            end = None
+        total_text = total_text.strip()
+        try:
+            total = int(total_text)
+        except ValueError:
+            total = None
+        return start, end, total
 
     def _iter_received(self, response, codec, situation):
         """Iterate over the bytes of the body as received, before decoding.
@@ -867,6 +907,7 @@ class RequestManager:
         output_handler.truncate(base_size)
         output_handler.seek(base_size)
         pbar.reset(total=content_length)
+        pbar.total = content_length
         decoder = encoding.make_decoder(codec) if decompress and codec != encoding.IDENTITY else None
         return decoder, 0, 0
 
@@ -891,7 +932,7 @@ class RequestManager:
             e = helpers.BugError(situation=situation)
             e.description = "Content-Type header not found in the response"
             raise e
-        extension = helpers.RESULT_FILE_EXTENSIONS.get(content_type)
+        extension = helpers.RESULT_FILE_EXTENSIONS.get(helpers.media_type(content_type))
         if extension:
             if not output_file:
                 self._logger.info(
