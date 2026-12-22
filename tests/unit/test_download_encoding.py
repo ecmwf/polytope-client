@@ -18,9 +18,7 @@
 
 """Downloads of results served with a Content-Encoding.
 
-The responses come from a real HTTP server in a thread, so that the client sees
-the same HTTP behaviour as it does against BOBS: Content-Length and byte ranges
-over the *compressed* bytes, and a connection that can break mid-body.
+They come from a real HTTP server in a thread, which can break the connection.
 """
 
 import gzip
@@ -53,12 +51,10 @@ needs_zstd = pytest.mark.skipif(not encoding.zstd_decoder_available(), reason="n
 
 
 def decoders_built(codec, times):
-    """The decoders a download of ``codec`` builds: none for an unencoded body, which needs none."""
     return [] if codec == encoding.IDENTITY else [codec] * times
 
 
 def saved_file(result) -> Path:
-    """The file a download wrote to; a download that returned the bytes wrote no file."""
     assert isinstance(result, str), f"expected a saved file, got {type(result).__name__}"
     return Path(result)
 
@@ -71,7 +67,6 @@ def zstd_compress(body):
 
 def encode(body, codec):
     if codec == encoding.GZIP:
-        # A fixed mtime keeps the compressed bytes comparable between calls.
         return gzip.compress(body, mtime=0)
     if codec == encoding.ZSTD:
         return zstd_compress(body)
@@ -119,39 +114,31 @@ class Spec:
         self.content_encoding = content_encoding
         self.content_length = content_length
         self.honour_range = honour_range
-        # Number of body bytes to write on the first request before hanging up.
+        #: Body bytes to write on the first request before hanging up.
         self.drop_after = drop_after
         self.content_type = content_type
         #: Status code to answer with, instead of 200 (or 206 for a range).
         self.status = status
-        #: Compress every body with the best codec the client advertised, the
-        #: way the Polytope frontend's compression layer does.
+        #: Compress every response, JSON included, as the frontend does.
         self.encode_per_accept_encoding = encode_per_accept_encoding
-        #: Body served to every request after the first one, for a server that
-        #: answers a Range with a different object than it first announced.
+        #: Body served after the first request.
         self.restart_payload = restart_payload
         self.restart_content_encoding = restart_content_encoding
-        #: Answer a Range with a 206 that carries the whole object, the way a
-        #: store that acknowledges the range but ignores its offset would.
+        #: Answer a Range with a 206 that carries the whole object.
         self.misplaced_range = misplaced_range
-        #: Content-Type of every response after the first one, for a store that
-        #: labels the bytes of a result with something of its own.
+        #: Content-Type served after the first request.
         self.resumed_content_type = resumed_content_type
-        #: Send Content-Length twice, which 'requests' joins with a comma.
         self.duplicate_content_length = duplicate_content_length
-        #: Refuse any Range request with this status, the way a store answers a
-        #: range at or past the end of the object with a 416.
+        #: Refuse any Range request with this status.
         self.range_status = range_status
         #: Hang up on every request, not only the first.
         self.drop_always = drop_always
         #: Total reported in the Content-Range of a 206, instead of the real one.
         self.range_total = range_total
-        #: Leave the Content-Range out of a 206.
         self.omit_content_range = omit_content_range
         #: Answer every request with a 206 of the second part, Range or not.
         self.always_partial = always_partial
-        #: Number of body bytes to write on the first request before going
-        #: silent with the connection left open.
+        #: Body bytes to write on the first request before going silent.
         self.stall_after = stall_after
 
 
@@ -159,15 +146,13 @@ class RecordingServer(ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = False
 
-    #: What to answer, and the headers of every request received so far.
     spec = Spec(b"")
     received = []
-    #: Lets go of the connections that a spec with 'stall_after' holds open.
+    #: Releases the connections held open by 'stall_after'.
     released: threading.Event
 
     def handle_error(self, request, client_address):
-        # Several tests break the connection on purpose; a traceback per
-        # dropped socket would only add noise.
+        # Connections are broken on purpose: no tracebacks.
         pass
 
 
@@ -175,7 +160,6 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_POST(self):
-        """Accept a request submission the way the Polytope frontend does."""
         server = cast(RecordingServer, self.server)
         self.rfile.read(_content_length(self.headers))
         self._record("post")
@@ -254,12 +238,6 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _send_encoded_like_the_frontend(self, spec):
-        """Compress the body per Accept-Encoding, JSON responses included.
-
-        The frontend wraps every response in tower-http's compression layer, so
-        a codec advertised for the sake of the result also comes back on the
-        JSON of a submission, a poll or an error.
-        """
         offered = [token.strip().lower() for token in (self.headers.get("Accept-Encoding") or "").split(",")]
         codec = encoding.IDENTITY
         for candidate in (encoding.ZSTD, encoding.GZIP):
@@ -276,7 +254,6 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _send_range_refusal(self, status, total):
-        """Refuse a Range the way a result store refuses an unsatisfiable one."""
         body = b"<Error><Code>InvalidRange</Code></Error>"
         self.send_response(status)
         self.send_header("Content-Type", "application/xml")
@@ -343,12 +320,7 @@ def get(server, **kwargs):
 
 
 class RaisingAfterBody:
-    """Wrap 'response.raw' so that the stream raises once the whole body arrived.
-
-    A store behind a pool of connections can reset the connection right after
-    the last byte, which urllib3 reports as a read error on a body that is in
-    fact complete.
-    """
+    """Wrap 'response.raw' so that the stream raises once the whole body arrived."""
 
     def __init__(self, raw, error=None):
         self._raw = raw
@@ -427,8 +399,6 @@ def test_progress_and_completeness_count_received_bytes(server, tmp_path, codec,
         manager()._download_to_file(get(server), output_file, append=False)
 
     assert Path(output_file).read_bytes() == BODY
-    # The completeness check compared the compressed bytes against
-    # Content-Length; the decoded bytes are what reached the file.
     written = [record.getMessage() for record in caplog.records if record.getMessage().startswith("Data saved: ")]
     assert len(written) == 1
     assert codec in written[0]
@@ -479,10 +449,8 @@ def test_resume_keeps_the_decoder_state(server, tmp_path, codec, monkeypatch):
     manager()._download_to_file(get(server), output_file, append=False)
 
     assert Path(output_file).read_bytes() == BODY
-    # Exactly one resume, asking for the compressed bytes that were missing.
     assert len(server.received) == 2
     assert server.received[1]["range"] == "bytes=%d-" % (len(payload) // 3)
-    # The decoder was built once and kept its state across the resume.
     assert decoders == decoders_built(codec, 1)
 
 
@@ -531,14 +499,11 @@ def test_resume_restarts_when_the_server_ignores_the_range(server, tmp_path, cod
     assert Path(output_file).read_bytes() == (prefix + BODY if append else BODY)
     assert len(server.received) == 2
     assert server.received[1]["range"] == "bytes=%d-" % (len(payload) // 3)
-    # The Range was ignored (200), so the decoder was rebuilt and the partial
-    # output discarded.
     assert decoders == decoders_built(codec, 2)
 
 
 @pytest.mark.parametrize("append", [False, True])
 def test_reset_adopts_the_content_length_of_the_new_response(server, tmp_path, append):
-    """The 200 that ignores the Range may serve a body of a different length."""
     compressed = encode(BODY, encoding.GZIP)
     assert len(compressed) != len(BODY)
     server.spec = Spec(
@@ -620,7 +585,6 @@ def test_206_that_starts_elsewhere_is_treated_as_a_reset(server, tmp_path, codec
     assert saved_file(result).read_bytes() == BODY
     assert len(server.received) == 2
     assert server.received[1]["range"] == "bytes=%d-" % (len(payload) // 3)
-    # The bytes already written were discarded and the decoder rebuilt.
     assert decoders == decoders_built(codec, 2)
 
 
@@ -646,7 +610,6 @@ def test_content_range_parsing(header, expected):
 
 @pytest.mark.parametrize("codec", CODECS)
 def test_complete_body_then_a_connection_error_is_a_success(server, tmp_path, codec):
-    """All the announced bytes arrived, so the error afterwards says nothing."""
     skip_unless_available(codec)
     payload = encode(BODY, codec)
     server.spec = Spec(payload, content_encoding=None if codec == encoding.IDENTITY else codec)
@@ -657,8 +620,6 @@ def test_complete_body_then_a_connection_error_is_a_success(server, tmp_path, co
     result = manager()._download_to_file(response, output_file, append=False)
 
     assert saved_file(result).read_bytes() == BODY
-    # No resume: the file is complete, and a Range at the end of the object
-    # would earn a 416 from a store that validates it.
     assert len(server.received) == 1
 
 
@@ -672,7 +633,6 @@ def test_complete_body_then_a_connection_error_is_a_success(server, tmp_path, co
     ],
 )
 def test_connection_error_without_a_content_length_is_retried(server, tmp_path, error):
-    """Nothing announced the length, so the body may well have been cut short."""
     server.spec = Spec(BODY, content_length=False)
 
     response = get(server)
@@ -699,7 +659,6 @@ def test_duplicated_content_length_is_treated_as_unknown(server, tmp_path, caplo
 
 
 def test_a_complete_body_is_never_resumed_into_a_416(server, tmp_path):
-    """A store refuses a range at the end of the object, and rightly so."""
     payload = encode(BODY, encoding.GZIP)
     server.spec = Spec(payload, content_encoding="gzip", range_status=416)
 
@@ -839,7 +798,6 @@ def test_client_refuses_an_invalid_boolean(tmp_path):
 def test_resume_that_is_not_a_continuation_asks_for_the_whole_result_again(
     server, tmp_path, codec, spec_options, decompress
 ):
-    """A part of the object is never taken for the whole of it, whatever the codec or decoder."""
     skip_unless_available(codec)
     payload = encode(BODY, codec)
     if spec_options.get("range_total") == "longer":
@@ -928,7 +886,6 @@ def test_set_config_canonicalises_a_session_value(tmp_path):
 
 
 def test_result_remembers_the_compression_it_resolved(monkeypatch, tmp_path):
-    """A later change of the configuration must not alter what its download asks for."""
     client = Client(
         config_path=tmp_path,
         address="http://example.test",
@@ -957,7 +914,6 @@ def test_result_remembers_the_compression_it_resolved(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("codec", [encoding.GZIP, encoding.ZSTD])
 def test_truncated_stream_with_matching_content_length_fails(server, tmp_path, codec):
-    # The end of the stream never arrives, but Content-Length matches what is sent.
     skip_unless_available(codec)
     server.spec = Spec(encode(BODY, codec)[:-8], content_encoding=codec)
 
@@ -966,7 +922,6 @@ def test_truncated_stream_with_matching_content_length_fails(server, tmp_path, c
         manager()._download_to_file(get(server), output_file, append=False)
 
     assert "no end marker" in str(raised.value)
-    # Fetching the same truncated object again cannot end any differently.
     assert len(server.received) == 1
 
 
@@ -1075,7 +1030,6 @@ def test_grib_decompress_false_without_output_file(server, tmp_path, monkeypatch
 
 
 def test_tensogram_download(server, tmp_path):
-    """The server sends tensogram identity-encoded; the body reaches the file untouched."""
     server.spec = Spec(BODY, content_type="application/vnd.ecmwf.tensogram")
 
     output_file = str(tmp_path / "result.tgm")
@@ -1096,7 +1050,6 @@ def test_tensogram_download_without_output_file_is_named_tgm(server, tmp_path, m
 
 
 def test_tensogram_decompress_false_keeps_an_encoded_stream(server, tmp_path):
-    """``decompress=False`` still names the codec, for a proxy that encoded the result anyway."""
     payload = encode(BODY, encoding.GZIP)
     server.spec = Spec(payload, content_encoding="gzip", content_type="application/vnd.ecmwf.tensogram")
 
@@ -1117,7 +1070,6 @@ def test_octet_stream_download(server, tmp_path):
 
 
 def test_buffered_body_is_still_written(server, tmp_path):
-    """A response whose body was already read is written from memory."""
     server.spec = Spec(encode(BODY, encoding.GZIP), content_encoding="gzip")
     response = get(server)
     assert response.content  # consumes and decodes the body
@@ -1143,8 +1095,6 @@ def test_accept_encoding_header_values(monkeypatch):
     with pytest.raises(ValueError):
         encoding.accept_encoding_header("br")
 
-    # urllib3 decodes every response that is not a result, so what it can do
-    # with zstd decides whether zstd is advertised at all.
     set_urllib3_decoders(monkeypatch, ["gzip", "deflate", "zstd"])
     assert encoding.accept_encoding_header("auto") == "zstd, gzip"
     assert encoding.accept_encoding_header("zstd") == "zstd"
@@ -1181,19 +1131,12 @@ def test_explicit_zstd_without_urllib3_support_is_refused(monkeypatch):
         encoding.accept_encoding_header("zstd")
 
     hint = encoding.zstd_hint()
-    # The hint names the decoder this urllib3 looks for, not just any package.
     assert any(package in hint for package in ["backports.zstd", "compression.zstd"])
     assert hint in str(raised.value)
 
 
 def test_json_error_compressed_by_the_frontend_is_still_parsed(server, tmp_path):
-    """The frontend compresses every response per Accept-Encoding, errors included.
-
-    A codec advertised for the sake of the result therefore also comes back on
-    the JSON of a failed submission, and that body is decoded by urllib3 before
-    the client sees it. Advertising zstd to an urllib3 that cannot decode it
-    left response.json() with raw zstd bytes and buried the server's message.
-    """
+    """urllib3 decodes this one, so it must support every codec advertised."""
     message = "invalid request: 'class: d1' is missing keys"
     server.spec = Spec(
         json.dumps({"message": message}).encode(),
@@ -1216,7 +1159,6 @@ def test_json_error_compressed_by_the_frontend_is_still_parsed(server, tmp_path)
     submit = server.received[0]
     assert submit["method"] == "post"
     assert submit["accept-encoding"] == encoding.accept_encoding_header("auto")
-    # zstd is offered only when urllib3 brought a decoder of its own.
     assert ("zstd" in submit["accept-encoding"]) == encoding.zstd_available()
 
 
@@ -1255,8 +1197,7 @@ def test_default_headers_are_explicit(server):
     )
 
     sent = server.received[-1]
-    # Explicitly gzip only: 'deflate', which requests would offer by default,
-    # is not something this client can decode on the download path.
+    # requests would add 'deflate', which this client cannot decode.
     assert sent["accept-encoding"] == "gzip"
     assert sent["user-agent"].startswith("polytope-client/")
 
@@ -1301,7 +1242,6 @@ def test_compression_option_reaches_the_submit_and_download_requests(monkeypatch
 
 
 def test_result_download_asks_for_the_submitted_codec(monkeypatch, tmp_path):
-    """An asynchronous retrieve settled the codec; its download must ask for it."""
     captured = []
 
     class Response:
@@ -1337,12 +1277,10 @@ def test_result_download_asks_for_the_submitted_codec(monkeypatch, tmp_path):
     assert results[0].compression == "none"
     results[0].download(pointer=True)
 
-    # The submit and the download of the result, not the 'auto' default.
     assert captured == ["identity", "identity"]
 
 
 def test_pointer_closes_the_unread_result_body(monkeypatch, tmp_path):
-    """Nothing reads the body of the result, so the connection is let go."""
     closed = []
 
     class Response:
@@ -1440,7 +1378,6 @@ def test_invalid_decompress_environment_variable_is_refused(tmp_path, monkeypatc
     with pytest.raises(ValueError) as raised:
         Client(config_path=tmp_path / "env")
 
-    # the error names the variable and the value, so that 'yes' is not read as False
     assert "POLYTOPE_DECOMPRESS" in str(raised.value)
     assert "yes" in str(raised.value)
 
@@ -1462,11 +1399,6 @@ def test_gzip_multiple_members():
 
 @pytest.mark.parametrize("offset", [-1, 0, 1], ids=["before", "on", "after"])
 def test_multi_member_gzip_across_a_read_boundary(server, tmp_path, offset):
-    """Two gzip members whose boundary lands on a read-chunk edge.
-
-    The member ends in the middle of a 64 KiB read, exactly on its edge, or one
-    byte past it, which is where the switch to the next member goes wrong.
-    """
     data = random.Random(0).randbytes(64 * 1024)
     first = gzip.compress(data, mtime=0)
     second = gzip.compress(data[::-1], mtime=0)
@@ -1516,7 +1448,6 @@ def test_highly_compressible_body_is_written_identically(server, tmp_path, codec
 
 
 def test_retrieve_resumes_a_tensogram_result_whose_connection_dropped(server, tmp_path):
-    """A tensogram result is streamed and resumed like any other, never buffered as JSON."""
     server.spec = Spec(BODY, content_type="application/vnd.ecmwf.tensogram", drop_after=len(BODY) // 3)
 
     client = Client(
@@ -1557,7 +1488,6 @@ def test_pointer_asks_for_compressed_data_only_when_told_to(server, tmp_path, op
 
 @pytest.mark.parametrize("codec", CODECS)
 def test_retrieve_submits_and_downloads_an_encoded_result(server, tmp_path, codec):
-    """Submit, poll and download through the public API, server and all."""
     skip_unless_advertisable(codec)
     server.spec = Spec(encode(BODY, codec), content_encoding=None if codec == encoding.IDENTITY else codec)
 

@@ -32,8 +32,6 @@ class Result:
         self.append = append
         self.request_manager = request_manager
         self.decompress = decompress
-        # The codec of the result was settled when the request was submitted, so
-        # the download asks for the one that was submitted with.
         self.compression = compression
 
     def download(self, **kwargs):

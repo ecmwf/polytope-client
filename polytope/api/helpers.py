@@ -243,22 +243,16 @@ def authenticated(method):
 # Header-related helper functions
 ###
 
-#: Media types the service delivers as a result file, and the extension each is saved with when the
-#: caller names no output file.  Media types absent from this map are refused, except
-#: ``application/octet-stream``, which the caller may also take as bytes.
+#: Media types saved as a result file, and the default extension of each.
 RESULT_FILE_EXTENSIONS = {
     "application/prs.coverage+json": ".covjson",
     "application/x-grib": ".grib",
-    # feature extraction with format: tensogram; .tgm is the extension tensogram's own tools use
     "application/vnd.ecmwf.tensogram": ".tgm",
 }
 
-#: Content types of a request result. Their bodies are downloaded in a stream,
-#: never buffered or parsed as JSON by the response pre-processing.
+#: Their bodies are streamed by the caller, not read by process_response.
 RESULT_CONTENT_TYPES = frozenset(RESULT_FILE_EXTENSIONS) | {"application/octet-stream"}
 
-#: Advertised to every endpoint that does not set the header explicitly. The
-#: download path sets it from the 'compression' option instead.
 DEFAULT_ACCEPT_ENCODING = "gzip"
 
 
@@ -363,7 +357,6 @@ def normalize_extra_headers(extra_headers, reject_unsafe=True):
     return normalized
 
 
-#: Spellings accepted for a boolean configuration item given as a string.
 TRUE_VALUES = ("true", "1")
 FALSE_VALUES = ("false", "0")
 
@@ -617,12 +610,8 @@ def process_response(response, situation, url, method, stream, request_content, 
     response_title = response_type_str + " (" + str(response.status_code) + ")"
 
     content_type = media_type(response.headers.get("Content-Type"))
-    # The body of a result is left unread here: reading it would
-    # buffer (and decode) the whole download, and the streaming downloader would
-    # find nothing left to read. The caller says so for the requests it makes to
-    # download a result, because a result store labels those bodies as it likes
-    # ('binary/octet-stream' from MinIO, 'application/xml' for an error); the
-    # content types are what the generic path has to go by.
+    # A result is left unread for the caller to stream. 'result_body' is needed
+    # because a store may label it otherwise ('binary/octet-stream' from MinIO).
     is_result_body = (result_body and 200 <= response.status_code < 300) or content_type == "application/x-grib"
     is_result_body = is_result_body or (stream and response.status_code < 400 and content_type in RESULT_CONTENT_TYPES)
     if is_result_body:
@@ -678,9 +667,8 @@ def try_request(
 ):
     """Make an HTTP request and pre-process the response.
 
-    'result_body' marks a request whose successful response is the body of a
-    result, to be read by the caller instead of here, whatever Content-Type the
-    result store labels it with.
+    With 'result_body', a successful response is left for the caller to read,
+    whatever its Content-Type.
     """
     url = kwargs.get("url", None)
     verify = not skip_tls
@@ -725,7 +713,6 @@ def try_request(
                     "Recovering from HTTP error ("
                     + str(response.status_code)
                     + ": "
-                    # requests only exposes the code -> name table privately
                     + getattr(requests.status_codes, "_codes")[response.status_code][0]
                     + ")"
                 )

@@ -36,8 +36,7 @@ from tqdm import tqdm
 from . import encoding, helpers
 from .Result import Result
 
-#: Exceptions raised when the connection breaks in the middle of a download and
-#: resuming the transfer is sensible.
+#: Exceptions after which a download is resumed.
 DOWNLOAD_INTERRUPTIONS = (
     requests.exceptions.ChunkedEncodingError,
     requests.exceptions.ConnectionError,
@@ -45,8 +44,6 @@ DOWNLOAD_INTERRUPTIONS = (
     requests.exceptions.Timeout,
     urllib3.exceptions.ProtocolError,
     urllib3.exceptions.ReadTimeoutError,
-    # A TLS record that arrives broken or a session that is renegotiated away
-    # mid-body: urllib3 raises this one outside the ProtocolError hierarchy.
     urllib3.exceptions.SSLError,
     ConnectionError,
 )
@@ -64,12 +61,10 @@ def _undo_append_on_failure(path, base_size):
 
 
 class RequestManager:
-    # Download retry behaviour and read size (overridable, mainly for tests)
     # Attempts in a row that bring no new data before a download is given up
     _http_max_attempts = 10
     _new_attempt_period = 10
-    # Seconds without a byte from the server before a status or download
-    # request is retried; has to exceed the long poll of the server (15 s)
+    # Seconds; has to exceed the long poll of the server
     _read_timeout = 60
     _download_chunk_size = 64 * 1024
 
@@ -77,7 +72,7 @@ class RequestManager:
         self.config = config
         self.auth = auth
         self.coll_visitor = coll_visitor
-        # Files saved as received by this client: path -> (saved path, codec)
+        # path -> (saved path, codec)
         self._saved_as_received = {}
         if logger:
             self._logger = logger
@@ -535,13 +530,9 @@ class RequestManager:
     def _download_to_file(self, response, output_file, append, decompress=True):
         """Stream the body of 'response' into 'output_file'.
 
-        The bytes are counted as received, before decoding, and, unless
-        'decompress' is False, fed through a streaming decoder owned by this
-        method. That count is what Content-Length announces and what byte
-        ranges address when the body carries a Content-Encoding, so it is also
-        what drives the progress bar, a resumed request and the completeness
-        check. The decoder keeps its state across a resume, which is why no
-        temporary file is needed.
+        Content-Length and byte ranges refer to the bytes as received, before
+        decoding, so those are what is counted. The decoder keeps its state
+        across a resume.
         """
         situation = "trying to download data"
         output_file = os.path.abspath(os.path.expanduser(output_file))
@@ -549,8 +540,6 @@ class RequestManager:
 
         buffered = getattr(response, "_content", None)
         if isinstance(buffered, (bytes, bytearray)):
-            # The whole body was already read (and decoded) by the HTTP
-            # library, so there is nothing left to stream.
             return self._write_buffered_body(bytes(buffered), output_file, append, codec, decompress)
 
         if not decompress:
@@ -574,7 +563,6 @@ class RequestManager:
         start = time.time()
         mode = "ab" if append else "wb"
         base_size = os.path.getsize(output_file) if append and os.path.exists(output_file) else 0
-        # An unencoded body needs no decoder: the chunks are written as they arrive.
         decoder = encoding.make_decoder(codec) if decompress and codec != encoding.IDENTITY else None
         received_bytes = 0
         decoded_written = 0
@@ -606,8 +594,6 @@ class RequestManager:
                             output_handler.write(chunk)
                             decoded_written += len(chunk)
                         else:
-                            # One chunk of compressed bytes can decode to much
-                            # more than itself, so it is written in slices.
                             for piece in self._decode_pieces(decoder, chunk, situation):
                                 output_handler.write(piece)
                                 decoded_written += len(piece)
@@ -626,11 +612,7 @@ class RequestManager:
                     )
                     raise e
 
-                # Every announced byte arrived, so an error raised afterwards (a
-                # connection reset after the last byte, a pooled connection torn
-                # down) says nothing about the data. Without a Content-Length
-                # there is nothing to verify the body against and an interruption
-                # must not be ignored.
+                # An error raised after the last announced byte does not matter.
                 verified = content_length is not None and received_bytes == content_length
                 if (interruption is None or verified) and self._download_complete(
                     decoder, received_bytes, content_length
@@ -643,10 +625,7 @@ class RequestManager:
                     self._logger.info("Data downloaded successfully")
                     break
 
-                # The stream of the codec does not end where the body does, so
-                # the object on the server is truncated: downloading the same
-                # bytes again, from the start or from a byte range, cannot end
-                # any differently.
+                # The object on the server is truncated: retrying cannot help.
                 if verified and decoder is not None and decoder.verifies_end_of_stream and not decoder.eof:
                     e = helpers.PolytopeError(situation)
                     e.description = "Download failed: all %s bytes received but the %s stream has no end marker" % (
@@ -684,8 +663,6 @@ class RequestManager:
                 )
                 time.sleep(new_attempt_period)
 
-                # Byte ranges address the bytes as received, which are the
-                # compressed ones when the body carries a Content-Encoding.
                 resuming = content_length is not None and received_bytes > 0
                 if resuming:
                     headers["Range"] = "bytes=%d-" % received_bytes
@@ -709,8 +686,6 @@ class RequestManager:
                         + "discarding the %s byte(s) already written" % decoded_written
                     )
                 if not resumed and not self._is_whole_body(response):
-                    # Only a part of the object came back: it is no use as the
-                    # new start of the file, so ask for the whole object.
                     response.close()
                     headers.pop("Range", None)
                     self._logger.warning("Requesting the whole result again, without a Range")
@@ -723,10 +698,7 @@ class RequestManager:
                         )
                         raise e
                 if not resumed:
-                    # The decoder is rebuilt for the body that is being served
-                    # now, and so is the total it is measured against: this
-                    # response may be longer, shorter or encoded differently
-                    # than the one that was interrupted.
+                    # The new body may differ in length and encoding.
                     new_codec = encoding.content_encoding_codec(
                         response.headers.get("Content-Encoding"), situation=situation
                     )
@@ -780,12 +752,7 @@ class RequestManager:
         raise e
 
     def _content_length(self, response):
-        """The number of bytes a response announces, as received, or None when unknown.
-
-        A malformed Content-Length, or several of them (which 'requests' hands
-        over joined by commas), says nothing usable about the body, so the
-        download runs to the end of the stream instead.
-        """
+        """The Content-Length of a response, or None when it is absent or malformed."""
         value = response.headers.get("Content-Length")
         if value is None:
             return None
@@ -835,15 +802,7 @@ class RequestManager:
         return start == 0 and end is not None and total is not None and end + 1 == total
 
     def _range_honoured(self, response, received_bytes, content_length):
-        """Whether a response continues the download at the byte asked for.
-
-        A 206 is only a continuation of what was already written when its
-        Content-Range says so: a store that answers with the whole object, or
-        with a different object altogether, has to be treated as a restart.
-
-        The bytes usually come from a result store rather than from the
-        Polytope server, so none of this can be taken for granted.
-        """
+        """Whether a response continues the same object at the byte asked for."""
         if response.status_code != requests.codes.partial_content:
             return False
         header = response.headers.get("Content-Range")
@@ -870,11 +829,7 @@ class RequestManager:
 
     @staticmethod
     def _parse_content_range(value):
-        """Read a 'bytes <start>-<end>/<total>' header as (start, end, total).
-
-        'end' and 'total' are None when the header does not state them ('*'),
-        and the whole result is None when the header is absent or cannot be read.
-        """
+        """Read 'bytes <start>-<end>/<total>' as (start, end, total), or None if unreadable."""
         if not value:
             return None
         text = str(value).strip()
@@ -898,12 +853,7 @@ class RequestManager:
         return start, end, total
 
     def _iter_received(self, response, codec, situation):
-        """Iterate over the bytes of the body as received, before decoding.
-
-        'requests' decodes Content-Encoding transparently in iter_content(), so
-        the raw urllib3 stream with decode_content=False is the only way to see
-        (and count) the bytes that Content-Length and byte ranges refer to.
-        """
+        """Iterate over the body before decoding, which iter_content() would do."""
         raw = getattr(response, "raw", None)
         if raw is not None and hasattr(raw, "stream"):
             return raw.stream(self._download_chunk_size, decode_content=False)
@@ -995,9 +945,6 @@ class RequestManager:
         elif helpers.media_type(content_type) == "application/octet-stream":
             if output_file:
                 return self._download_to_file(response, output_file, append, decompress=decompress)
-            # No file to write to, so the caller gets the data itself: 'requests'
-            # buffers the whole body in memory and decodes any Content-Encoding
-            # on the way, which is why nothing is streamed or resumed here.
             return response.content
         else:
             e = helpers.BugError(situation=situation)
@@ -1059,10 +1006,8 @@ class RequestManager:
         :param compression: Codec advertised to the server: 'auto' (default;
         the best codec this client can decode, which is 'zstd, gzip' on any
         supported installation), 'none', 'gzip' or 'zstd'.
-        The codec a result is stored with is settled when the request is
-        submitted, so this is the codec that submission asked for; a server
-        that compresses responses as it serves them honours it here too. With
-        pointer = True, 'auto' asks for uncompressed data.
+        Results stored by the server keep the codec asked for at submission.
+        With pointer = True, 'auto' asks for uncompressed data.
         Defaults to the value of the 'compression' configuration item.
         :type compression: str
         :param decompress: Whether to decompress the result while downloading
@@ -1156,8 +1101,6 @@ class RequestManager:
                 "contentLength": response.headers.get("Content-Length"),
                 "contentType": response.headers.get("Content-Type"),
             }
-            # The body of the result was left unread for the downloader
-            # that is not going to run: give the connection back to the pool.
             response.close()
             if self.config._cli:
                 print(pprint.pformat(result))

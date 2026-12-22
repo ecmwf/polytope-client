@@ -13,10 +13,8 @@ dependencies = [
   "jsonschema",
   "docstring_parser",
   "tqdm",
-  # urllib3 2.6 is the first to decode zstd with backports.zstd (Python before
-  # 3.14) or compression.zstd (3.14 and later), and 2.8.1 fixes gzip bodies of
-  # several members. These two together give every supported interpreter a zstd
-  # decoder, for results and for every other response alike.
+  # 2.6 is the first to decode zstd with backports.zstd; 2.8.1 fixes gzip bodies
+  # of several members.
   "urllib3>=2.8.1",
   "backports.zstd>=1.0.0; python_version < \"3.14\"",
 ]

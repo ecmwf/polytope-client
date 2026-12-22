@@ -18,16 +18,9 @@
 
 """Content-Encoding support for Polytope downloads.
 
-The Polytope server may store and serve a result compressed, in which case the
-HTTP response carries ``Content-Encoding`` and a ``Content-Length`` counting the
-*compressed* bytes, and byte ranges address the *compressed* stream. The client
-therefore counts the bytes as received, before decoding
-(``decode_content=False``), and decodes them with one of the streaming decoders
-below, whose state survives a resumed request.
-
-A codec is advertised in ``Accept-Encoding`` only when this module can decode a
-result body with it *and* urllib3 can decode the other responses with it, since
-those are decoded before the client sees them.
+Results are decoded here, with streaming decoders that survive a resumed
+request. Every other response is decoded by urllib3, so a codec is advertised
+only when both can decode it.
 """
 
 import importlib
@@ -45,23 +38,16 @@ ZSTD = "zstd"
 AUTO = "auto"
 NONE = "none"
 
-#: Values accepted by the ``compression`` option.
 COMPRESSION_OPTIONS = (AUTO, NONE, GZIP, ZSTD)
 
-#: Aliases a server may use for a gzip-encoded body.
 GZIP_ALIASES = (GZIP, "x-gzip")
 
-#: File name suffix used when the compressed stream is kept as received.
 SUFFIXES = {GZIP: ".gz", ZSTD: ".zst"}
 
-#: Largest amount of data a decoder is asked to produce in one call, so that a
-#: single compressed chunk as received cannot expand into gigabytes of memory.
+#: Most a decoder produces per call, so that a small chunk cannot fill the memory.
 MAX_DECODED_SLICE = 8 * 1024 * 1024
 
-#: Modules that provide a streaming zstd decompressor, in the order urllib3
-#: itself tries them: the standard library module (Python 3.14+) and its
-#: backport. One of the two is always installed, since 'backports.zstd' is a
-#: dependency of this client on every earlier interpreter.
+#: The standard library module (Python 3.14+) and its backport, in urllib3's order.
 ZSTD_MODULES = ("compression.zstd", "backports.zstd")
 
 
@@ -83,11 +69,7 @@ def zstd_hint():
 
 
 def zstd_module():
-    """Return the module to decode zstd with, or None when none is installed.
-
-    The candidates are tried in the order urllib3 uses them, so that a result
-    body is decoded by the same implementation as every other response.
-    """
+    """Return the module to decode zstd with, or None when none is installed."""
     for name in ZSTD_MODULES:
         module = _import(name)
         if module is not None:
@@ -101,11 +83,7 @@ def zstd_decoder_available():
 
 
 def zstd_decompressobj():
-    """Return a streaming zstd decompressor for a single frame.
-
-    Both backends expose ``decompress(data, max_length)``, ``needs_input`` and
-    ``eof``, which is what bounds how much a single call may produce.
-    """
+    """Return a streaming zstd decompressor for a single frame."""
     module = zstd_module()
     if module is None:
         raise unsupported_encoding_error(ZSTD, reason="no zstd decoder is installed")
@@ -115,14 +93,8 @@ def zstd_decompressobj():
 def zstd_available():
     """Whether zstd may be advertised in ``Accept-Encoding``.
 
-    This module decodes result bodies only. Every other response (the JSON of
-    a submission, a poll, an error) is decoded by urllib3 before the client
-    sees it, so advertising a codec urllib3 cannot decode turns those bodies
-    into undecodable bytes. urllib3 therefore has the last word, whatever this
-    module could decode, and ``BaseHTTPResponse.CONTENT_DECODERS`` is the list
-    urllib3 itself consults: ``HAS_ZSTD`` is absent on urllib3 2.0 and 2.1,
-    which do decode zstd (through the 'zstandard' package), and on 1.26, which
-    does not. The decoder of this module is needed as well, for the result.
+    ``CONTENT_DECODERS`` is the list urllib3 consults; not every version that
+    decodes zstd has ``HAS_ZSTD``.
     """
     if not zstd_decoder_available():
         return False
@@ -146,19 +118,12 @@ def zstd_unavailable_error(situation=None):
 
 
 def accept_encoding_header(compression, situation=None, logger=None):
-    """Map the ``compression`` option onto an ``Accept-Encoding`` header value.
-
-    Only codecs this client can decode are advertised. The Polytope server fixes
-    the codec of a result when the request is submitted, so this header matters
-    on the submit request.
-    """
+    """Map the ``compression`` option onto an ``Accept-Encoding`` header value."""
     value = IDENTITY if compression is None else str(compression).strip().lower()
     if value == AUTO:
         if zstd_available():
             return "zstd, gzip"
-        # The dependencies of this client give every supported interpreter a
-        # zstd decoder, so getting here means the environment was built around
-        # them (an urllib3 older than the pin, say). gzip still works.
+        # Only possible when the pinned dependencies were not respected.
         (logger or logging.getLogger(__name__)).warning(
             "Asking for gzip only: the installed urllib3 has no zstd decoder (%s)" % zstd_hint()
         )
@@ -190,9 +155,7 @@ def unsupported_encoding_error(value, situation=None, reason=None):
 def content_encoding_codec(value, situation=None):
     """Return the canonical codec name of a ``Content-Encoding`` header value.
 
-    An absent, empty or identity header means no encoding. Anything this client
-    cannot decode (deflate, br, several stacked encodings) raises, so that a
-    wrongly decoded file is never written.
+    Raises for anything this client cannot decode.
     """
     if value is None:
         return IDENTITY
@@ -246,7 +209,6 @@ class GzipDecoder:
             out = self._obj.decompress(data, MAX_DECODED_SLICE)
             if out:
                 yield out
-            # What did not fit in the slice above waits in unconsumed_tail.
             while self._obj.unconsumed_tail:
                 out = self._obj.decompress(self._obj.unconsumed_tail, MAX_DECODED_SLICE)
                 if out:
@@ -280,7 +242,6 @@ class ZstdDecoder:
             out = self._obj.decompress(data, MAX_DECODED_SLICE)
             if out:
                 yield out
-            # What the slice above left behind is decoded without more input.
             while not self._obj.needs_input and not self._obj.eof:
                 out = self._obj.decompress(b"", MAX_DECODED_SLICE)
                 if out:
@@ -296,7 +257,7 @@ class ZstdDecoder:
 
 
 def make_decoder(codec):
-    """A streaming decoder for ``codec``; the identity codec needs none (the caller writes the bytes)."""
+    """A streaming decoder for ``codec``, which must not be identity."""
     if codec == GZIP:
         return GzipDecoder()
     if codec == ZSTD:

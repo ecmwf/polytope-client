@@ -143,9 +143,6 @@ class Config:
         for var in self.file_config_items:
             val = os.environ.get(fun(var))
             if val:
-                # An environment variable arrives as a string: validate and
-                # canonicalise it here, as the session and file paths do, rather
-                # than leaving a typo to surface on the first request.
                 if var == "extra_headers":
                     val = helpers.parse_extra_headers_json(val)
                 elif var == "compression":
