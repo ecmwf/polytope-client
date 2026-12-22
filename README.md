@@ -13,7 +13,7 @@ This repository contains the source code and documentation of a Polytope client 
 
 ## 1. Installation
 
-Install the Polytope client with python3 (>= 3.6) and pip as follows:
+Install the Polytope client with python3 (>= 3.10) and pip as follows:
 
 ```bash
 python3 -m pip install --upgrade git+https://github.com/ecmwf-projects/polytope-client.git@master
@@ -169,9 +169,9 @@ export POLYTOPE_DECOMPRESS=False
 polytope retrieve mars request.yaml output.grib --compression gzip --no-decompress  # writes output.grib.gz
 ```
 
-zstd needs nothing installed by hand: `urllib3 >= 2.5` and `backports.zstd` (on Python before 3.14, which has `compression.zstd` in the standard library) are dependencies of this client, so every supported installation can decode zstd and `auto` advertises `zstd, gzip`.
+zstd needs nothing installed by hand: `urllib3 >= 2.8.1` and `backports.zstd` (on Python before 3.14, which has `compression.zstd` in the standard library) are dependencies of this client, so every supported installation can decode zstd and `auto` advertises `zstd, gzip`.
 
-`urllib3` 2.5 is the first version that decodes zstd with either of those two, which is why it is the floor this client pins. `zstd` is only advertised when `urllib3` itself can decode it, which the client settles by asking `urllib3` which codecs it found decoders for: every response that is not a result (the JSON of a submission, a poll or an error) is decoded by `urllib3`, so a codec `urllib3` does not know would make those bodies unreadable. An installation that pushed `urllib3` below the pin therefore asks for `gzip` alone, with a warning.
+`urllib3` 2.6 is the first version that decodes zstd with either of those two, and 2.8.1 fixes the decoding of gzip bodies made of several members, which is why that is the floor this client pins. `zstd` is only advertised when `urllib3` itself can decode it, which the client settles by asking `urllib3` which codecs it found decoders for: every response that is not a result (the JSON of a submission, a poll or an error) is decoded by `urllib3`, so a codec `urllib3` does not know would make those bodies unreadable. An installation that pushed `urllib3` below the pin therefore asks for `gzip` alone, with a warning.
 
 Asking for `compression = 'zstd'` when `urllib3` cannot decode zstd is an error, and so is a result served with an encoding this client cannot decode (for example `br` or `deflate`): the client refuses rather than writing a file that is not what it claims to be.
 
