@@ -179,7 +179,7 @@ zstd needs nothing installed by hand: `urllib3 >= 2.8.1` and `backports.zstd` (o
 
 Asking for `compression = 'zstd'` when `urllib3` cannot decode zstd is an error, and so is a result served with an encoding this client cannot decode (for example `br` or `deflate`): the client refuses rather than writing a file that is not what it claims to be.
 
-With `pointer = True` no data is downloaded, and the `contentLength` reported by the server is the size of the *compressed* result when the result is stored compressed.
+With `pointer = True` no data is downloaded, and whatever fetches the `location` has to decode the result itself. `auto` therefore asks for uncompressed data; ask for `gzip` or `zstd` explicitly if your downloader decodes `Content-Encoding`. The `contentLength` is then the size of the *compressed* result. The codec is settled at submission, so submit with `compression = 'none'` if you will ask an asynchronous `Result` for a pointer.
 
 An interrupted download resumes from the compressed byte offset and keeps decoding where it left off, with no temporary files. If the server ignores the `Range` request, the output file is rewound and the download starts again. A connection that delivers nothing for a minute counts as interrupted. The client gives up after 10 attempts in a row that bring no new data. If a download with `append = True` fails, the output file is cut back to what it held before.
 

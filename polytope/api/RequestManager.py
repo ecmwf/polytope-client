@@ -84,9 +84,12 @@ class RequestManager:
         else:
             self._logger = logging.getLogger(__name__)
 
-    def _compression_option(self, compression=None):
+    def _compression_option(self, compression=None, pointer=False):
         if compression is None:
             compression = self.config.get().get("compression", encoding.AUTO)
+        if pointer and str(compression).strip().lower() == encoding.AUTO:
+            # Whoever fetches the location decodes the result, not this client.
+            return encoding.NONE
         return compression
 
     def _decompress_option(self, decompress=None):
@@ -356,7 +359,8 @@ class RequestManager:
         :param compression: Codec to ask the server to compress the result
         with: 'auto' (default; the best codec this client can decode, which is
         'zstd, gzip' on any supported installation), 'none', 'gzip' or 'zstd'.
-        The codec is fixed when the request is submitted.
+        The codec is fixed when the request is submitted. With pointer = True,
+        'auto' asks for uncompressed data.
         Defaults to the value of the 'compression' configuration item.
         :type compression: str
         :param decompress: Whether to decompress the result while downloading
@@ -367,7 +371,7 @@ class RequestManager:
         :returns: None
         """
         situation = "trying to submit a retrieval request"
-        compression = self._compression_option(compression)
+        compression = self._compression_option(compression, pointer)
         accept_encoding = encoding.accept_encoding_header(compression, situation=situation, logger=self._logger)
         decompress = self._decompress_option(decompress)
 
@@ -1057,7 +1061,8 @@ class RequestManager:
         supported installation), 'none', 'gzip' or 'zstd'.
         The codec a result is stored with is settled when the request is
         submitted, so this is the codec that submission asked for; a server
-        that compresses responses as it serves them honours it here too.
+        that compresses responses as it serves them honours it here too. With
+        pointer = True, 'auto' asks for uncompressed data.
         Defaults to the value of the 'compression' configuration item.
         :type compression: str
         :param decompress: Whether to decompress the result while downloading
@@ -1072,7 +1077,7 @@ class RequestManager:
 
         situation = "trying to download data"
         accept_encoding = encoding.accept_encoding_header(
-            self._compression_option(compression), situation=situation, logger=self._logger
+            self._compression_option(compression, pointer), situation=situation, logger=self._logger
         )
         decompress = self._decompress_option(decompress)
 

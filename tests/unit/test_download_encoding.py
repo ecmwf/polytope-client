@@ -1534,6 +1534,27 @@ def test_retrieve_resumes_a_tensogram_result_whose_connection_dropped(server, tm
     assert server.received[-1]["range"] == "bytes=%d-" % (len(BODY) // 3)
 
 
+@pytest.mark.parametrize(
+    "options, expected",
+    [({}, "identity"), ({"compression": "auto"}, "identity"), ({"compression": "gzip"}, "gzip")],
+)
+@pytest.mark.parametrize("per_call", [True, False])
+def test_pointer_asks_for_compressed_data_only_when_told_to(server, tmp_path, options, expected, per_call):
+    """The location is fetched by something else, which may not decode the result."""
+    client = Client(
+        config_path=tmp_path / "config",
+        address="http://127.0.0.1:%d" % server.server_port,
+        insecure=True,
+        user_key="token",
+        quiet=True,
+        **({} if per_call else options),
+    )
+    client.retrieve("ecmwf-mars", {"param": "t"}, pointer=True, **(options if per_call else {}))
+
+    assert [request["method"] for request in server.received] == ["post", "get"]
+    assert [request["accept-encoding"] for request in server.received] == [expected, expected]
+
+
 @pytest.mark.parametrize("codec", CODECS)
 def test_retrieve_submits_and_downloads_an_encoded_result(server, tmp_path, codec):
     """Submit, poll and download through the public API, server and all."""
