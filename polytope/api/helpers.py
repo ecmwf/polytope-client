@@ -538,35 +538,7 @@ def convert_back(dictionary):
         if k == "port":
             dictionary[k] = int(v)
         elif k in ["quiet", "verbose", "insecure", "skip_tls", "decompress"]:
-            if isinstance(v, bool):
-                # The 'convert_back' function is used in two similar but
-                # different scenarios:
-                #  - to process the 'new_*' params (i.e. new_quiet and
-                #    new_verbose) specified via the CLI call to
-                #    'polytope config' (for which the 'new_' prefix is
-                #    removed) or the API call to Config.set.
-                #    In these cases their values come as strings and need
-                #    to be converted back to bool.
-                #  - to process the common configuration parameters
-                #    (i.e. quiet and verbose) in all calls to the CLI or
-                #    when initializing the API Client().
-                #    In these cases their values come as booleans and do
-                #    not need to be converted.
-                continue
-            if v == "True":
-                dictionary[k] = True
-            elif v == "False":
-                dictionary[k] = False
-            else:
-                raise ValueError(
-                    "When calling 'polytope config set', "
-                    + "the values for the keys 'quiet', 'verbose', "
-                    + "'insecure', 'skip_tls' and 'decompress' "
-                    + "can only take 'True' or 'False' "
-                    + "(the same applies if calling "
-                    + "polytope.api.Client.set_config or "
-                    + "polytope.api.Config.set)."
-                )
+            dictionary[k] = normalize_boolean(k, v)
         elif k == "key_path":
             dictionary[k] = os.path.expanduser(v)
         elif k == "extra_headers":
@@ -741,7 +713,7 @@ def try_request(
 
             logger.debug("Polytope client attempting HTTP " + method.upper() + " " + url + "\n" + str(request_content))
             response = method_to_call(**kwargs, verify=verify, stream=stream)
-        except requests.exceptions.ConnectionError as e:
+        except (requests.exceptions.ConnectionError, requests.exceptions.ReadTimeout) as e:
             response = None
             message = "Recovering from connection error."
             message += "\n" + str(e)

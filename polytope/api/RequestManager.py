@@ -17,6 +17,7 @@
 # does it submit to any jurisdiction.
 
 import collections
+import contextlib
 import copy
 import hashlib
 import logging
@@ -51,16 +52,33 @@ DOWNLOAD_INTERRUPTIONS = (
 )
 
 
+@contextlib.contextmanager
+def _undo_append_on_failure(path, base_size):
+    """Cut 'path' back to 'base_size' if the block fails; enter it before opening the file."""
+    try:
+        yield
+    except BaseException:
+        if os.path.exists(path) and os.path.getsize(path) > base_size:
+            os.truncate(path, base_size)
+        raise
+
+
 class RequestManager:
     # Download retry behaviour and read size (overridable, mainly for tests)
+    # Attempts in a row that bring no new data before a download is given up
     _http_max_attempts = 10
     _new_attempt_period = 10
+    # Seconds without a byte from the server before a status or download
+    # request is retried; has to exceed the long poll of the server (15 s)
+    _read_timeout = 60
     _download_chunk_size = 64 * 1024
 
     def __init__(self, config, auth, coll_visitor, logger=None):
         self.config = config
         self.auth = auth
         self.coll_visitor = coll_visitor
+        # Files saved as received by this client: path -> (saved path, codec)
+        self._saved_as_received = {}
         if logger:
             self._logger = logger
         else:
@@ -531,9 +549,18 @@ class RequestManager:
             # library, so there is nothing left to stream.
             return self._write_buffered_body(bytes(buffered), output_file, append, codec, decompress)
 
-        if not decompress and codec != encoding.IDENTITY:
+        if not decompress:
+            requested_file = output_file
             output_file = encoding.add_suffix(output_file, codec)
-            self._logger.info("Saving the %s-compressed data as received, without decompressing it" % codec)
+            if append:
+                try:
+                    self._check_same_codec(requested_file, codec, situation)
+                except helpers.PolytopeError:
+                    response.close()
+                    raise
+            self._saved_as_received[requested_file] = self._saved_as_received[output_file] = (output_file, codec)
+            if codec != encoding.IDENTITY:
+                self._logger.info("Saving the %s-compressed data as received, without decompressing it" % codec)
 
         content_length = self._content_length(response)
         if content_length is None:
@@ -547,11 +574,13 @@ class RequestManager:
         decoder = encoding.make_decoder(codec) if decompress and codec != encoding.IDENTITY else None
         received_bytes = 0
         decoded_written = 0
+        furthest = 0
         attempts = 1
         http_max_attempts = self._http_max_attempts
         new_attempt_period = self._new_attempt_period
 
         with (
+            _undo_append_on_failure(output_file, base_size) if append else contextlib.nullcontext(),
             open(output_file, mode) as output_handler,
             tqdm(
                 total=content_length,
@@ -626,6 +655,9 @@ class RequestManager:
                 url = response.request.url
                 headers = dict(response.request.headers)
 
+                if received_bytes > furthest:
+                    furthest = received_bytes
+                    attempts = 1
                 attempts += 1
 
                 if attempts > http_max_attempts:
@@ -728,6 +760,21 @@ class RequestManager:
         self._logger.info("Data saved successfully into " + output_file)
         return output_file
 
+    def _check_same_codec(self, requested_file, codec, situation):
+        """Refuse to append a result saved as received to one saved in another codec."""
+        saved_file, saved_codec = self._saved_as_received.get(requested_file, (None, codec))
+        if saved_codec == codec or not os.path.exists(saved_file):
+            return
+        names = {encoding.IDENTITY: "uncompressed", encoding.GZIP: "gzip", encoding.ZSTD: "zstd"}
+        e = helpers.PolytopeError(situation)
+        e.description = (
+            "Cannot append this result (%s) to the one already saved in %s (%s): with decompress=False, "
+            % (names[codec], saved_file, names[saved_codec])
+            + "results that go to one file must all be served with the same compression. "
+            + "Use decompress=True, submit with compression='none', or save each result to its own file"
+        )
+        raise e
+
     def _content_length(self, response):
         """The number of bytes a response announces, as received, or None when unknown.
 
@@ -761,6 +808,7 @@ class RequestManager:
                 url=url,
                 headers=headers,
                 skip_tls=self.config.get()["skip_tls"],
+                timeout=self._read_timeout,
                 result_body=True,
             )
         except helpers.HTTPResponseError as error:
@@ -789,12 +837,8 @@ class RequestManager:
         Content-Range says so: a store that answers with the whole object, or
         with a different object altogether, has to be treated as a restart.
 
-        The cases below belong to an object store rather than to the Polytope
-        server: a result is handed to the client as a result-store URL
-        (polytope-server ``result_encoding.rs``) and the bytes are served from
-        there, so a Range answered with a 200, a 206 that starts elsewhere and a
-        Content-Range whose total disagrees with the Content-Length are all
-        behaviour of a store this client does not control.
+        The bytes usually come from a result store rather than from the
+        Polytope server, so none of this can be taken for granted.
         """
         if response.status_code != requests.codes.partial_content:
             return False
@@ -944,7 +988,7 @@ class RequestManager:
                     random_id = "".join(random.choices(string.ascii_letters + string.digits, k=16))
                     output_file = "tmp" + random_id + extension
             return self._download_to_file(response, output_file, append, decompress=decompress)
-        elif content_type == "application/octet-stream":
+        elif helpers.media_type(content_type) == "application/octet-stream":
             if output_file:
                 return self._download_to_file(response, output_file, append, decompress=decompress)
             # No file to write to, so the caller gets the data itself: 'requests'
@@ -1073,6 +1117,7 @@ class RequestManager:
                 url=url,
                 headers=headers,
                 skip_tls=self.config.get()["skip_tls"],
+                timeout=self._read_timeout,
                 session=s,
             )
             if response.status_code == requests.codes.ok:

@@ -146,9 +146,9 @@ A Polytope server may compress a result and serve it with a `Content-Encoding`. 
 | Option | Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `compression` | `auto`, `none`, `gzip`, `zstd` | `auto` | Codec advertised to the server. `auto` offers `zstd, gzip`, the codecs this client can decode, and falls back to `gzip` alone when the installed `urllib3` has no zstd decoder. `none` asks for uncompressed data. The codec a result is stored with is settled when the request is submitted, and an asynchronous `Result` remembers it so that its `download()` asks for the same one. |
-| `decompress` | `True`, `False` | `True` | Whether to decompress the result while downloading it. With `False` the compressed stream is saved as received and the suffix of the codec the server used (`.gz` or `.zst`) is appended to the output file name; a result that was not compressed keeps the name asked for. |
+| `decompress` | `True`, `False` | `True` | Whether to decompress the result while downloading it. With `False` the compressed stream is saved as received and the suffix of the codec the server used (`.gz` or `.zst`) is appended to the output file name; a result that was not compressed keeps the name asked for. Results appended to one file this way must all be served with the same compression; otherwise the download fails. |
 
-A boolean option set through the environment, `set_config` or a call accepts `true`, `1`, `false` and `0`, in any case, and refuses anything else, such as `yes`, instead of reading it as `False`. In the configuration file, write a YAML boolean.
+A boolean option set through the environment, the `Client` constructor, `set_config` or a call accepts `true`, `1`, `false` and `0`, in any case, and refuses anything else, such as `yes`, instead of reading it as `False`. In the configuration file, write a YAML boolean.
 
 A result must be a clean stream: bytes after the end of a gzip or zstd stream make the download fail instead of being ignored.
 
@@ -181,7 +181,7 @@ Asking for `compression = 'zstd'` when `urllib3` cannot decode zstd is an error,
 
 With `pointer = True` no data is downloaded, and the `contentLength` reported by the server is the size of the *compressed* result when the result is stored compressed.
 
-An interrupted download resumes from the compressed byte offset and keeps decoding where it left off, with no temporary files. If the server ignores the `Range` request, the output file is rewound and the download starts again. The server hands out a result-store URL rather than serving the bytes itself (polytope-server `result_encoding.rs`), so what these cases describe is the behaviour of an object store: a `Range` answered with a 200, a 206 that starts somewhere else, a `Content-Range` whose total disagrees with the `Content-Length`.
+An interrupted download resumes from the compressed byte offset and keeps decoding where it left off, with no temporary files. If the server ignores the `Range` request, the output file is rewound and the download starts again. A connection that delivers nothing for a minute counts as interrupted. The client gives up after 10 attempts in a row that bring no new data. If a download with `append = True` fails, the output file is cut back to what it held before.
 
 &nbsp;
 

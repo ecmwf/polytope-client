@@ -113,6 +113,7 @@ class Spec:
         range_total=None,
         omit_content_range=False,
         always_partial=False,
+        stall_after=None,
     ):
         self.payload = payload
         self.content_encoding = content_encoding
@@ -149,6 +150,9 @@ class Spec:
         self.omit_content_range = omit_content_range
         #: Answer every request with a 206 of the second part, Range or not.
         self.always_partial = always_partial
+        #: Number of body bytes to write on the first request before going
+        #: silent with the connection left open.
+        self.stall_after = stall_after
 
 
 class RecordingServer(ThreadingHTTPServer):
@@ -158,6 +162,8 @@ class RecordingServer(ThreadingHTTPServer):
     #: What to answer, and the headers of every request received so far.
     spec = Spec(b"")
     received = []
+    #: Lets go of the connections that a spec with 'stall_after' holds open.
+    released: threading.Event
 
     def handle_error(self, request, client_address):
         # Several tests break the connection on purpose; a traceback per
@@ -233,6 +239,12 @@ class Handler(BaseHTTPRequestHandler):
                     "bytes %d-%d/%d" % (start, len(payload) - 1, spec.range_total or len(payload)),
                 )
             self.end_headers()
+            if first_get and spec.stall_after is not None:
+                self.wfile.write(body[: spec.stall_after])
+                self.wfile.flush()
+                server.released.wait(10)
+                self.close_connection = True
+                return
             self.wfile.write(body if drop_after is None else body[:drop_after])
         else:
             self.send_header("Transfer-Encoding", "chunked")
@@ -310,6 +322,7 @@ def _content_length(headers):
 def server():
     httpd = RecordingServer(("127.0.0.1", 0), Handler)
     httpd.received = []
+    httpd.released = threading.Event()
     httpd.spec = Spec(BODY)
     thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     thread.start()
@@ -362,6 +375,19 @@ class FakeConfig:
 
     def request_headers(self, base=None):
         return {} if base is None else dict(base)
+
+
+class NoAuth:
+    def get_auth_headers(self):
+        return []
+
+
+def json_response(content):
+    response = requests.Response()
+    response.status_code = 200
+    response.headers["Content-Type"] = "application/json"
+    response._content = json.dumps(content).encode()
+    return response
 
 
 def manager(**overrides):
@@ -688,13 +714,119 @@ def test_a_complete_body_is_never_resumed_into_a_416(server, tmp_path):
 
 
 def test_download_gives_up_after_the_maximum_attempts(server, tmp_path):
-    server.spec = Spec(BODY, drop_after=len(BODY) // 4, drop_always=True)
+    server.spec = Spec(BODY, drop_after=0, drop_always=True)
 
     output_file = str(tmp_path / "result.covjson")
     with pytest.raises(helpers.GivenUpDownloadError):
         manager()._download_to_file(get(server), output_file, append=False)
 
     assert len(server.received) == 3
+
+
+def test_restarts_that_get_no_further_count_as_failed_attempts(server, tmp_path):
+    server.spec = Spec(BODY, content_length=False, drop_after=len(BODY) // 4, drop_always=True)
+
+    with pytest.raises(helpers.GivenUpDownloadError):
+        manager()._download_to_file(get(server), str(tmp_path / "result.covjson"), append=False)
+
+    assert len(server.received) == 3
+
+
+def test_attempts_that_bring_new_data_do_not_count_towards_the_maximum(server, tmp_path):
+    server.spec = Spec(BODY, drop_after=len(BODY) // 8, drop_always=True)
+
+    output_file = str(tmp_path / "result.covjson")
+    manager()._download_to_file(get(server), output_file, append=False)
+
+    assert Path(output_file).read_bytes() == BODY
+    assert len(server.received) > 3
+
+
+def test_failed_append_leaves_the_file_as_it_was(server, tmp_path):
+    truncated = encode(BODY, encoding.GZIP)[:-20]
+    server.spec = Spec(truncated, content_encoding=encoding.GZIP)
+
+    output_file = tmp_path / "result.covjson"
+    output_file.write_bytes(b"before")
+    with pytest.raises(helpers.PolytopeError, match="no end marker"):
+        manager()._download_to_file(get(server), str(output_file), append=True)
+
+    assert output_file.read_bytes() == b"before"
+
+
+def test_stalled_download_resumes(server, tmp_path):
+    server.spec = Spec(BODY, stall_after=len(BODY) // 3)
+
+    request_manager = manager()
+    request_manager._read_timeout = 0.5
+    request_manager.auth = NoAuth()
+    output_file = str(tmp_path / "result.covjson")
+    try:
+        request_manager.download(url(server), output_file)
+    finally:
+        server.released.set()
+
+    assert Path(output_file).read_bytes() == BODY
+    assert len(server.received) == 2
+
+
+def test_status_request_that_times_out_is_retried(monkeypatch):
+    outcomes = [requests.exceptions.ReadTimeout("silent"), json_response({"message": "ok"})]
+
+    def fake_get(**kwargs):
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(helpers.time, "sleep", lambda seconds: None)
+    _, messages = helpers.try_request("get", "testing", [200], LOGGER, url="http://localhost", timeout=1)
+
+    assert messages == {"message": "ok"}
+
+
+@pytest.mark.parametrize("first, second", [("gzip", "identity"), ("identity", "gzip")])
+def test_results_saved_as_received_in_another_codec_are_not_appended(server, tmp_path, first, second):
+    def download(codec, append):
+        server.spec = Spec(encode(BODY, codec), content_encoding=codec)
+        return request_manager._download_to_file(get(server), output_file, append=append, decompress=False)
+
+    request_manager = manager()
+    output_file = str(tmp_path / "result.covjson")
+    other = tmp_path / ("result.covjson" + encoding.suffix(second))
+    other.write_bytes(b"from an earlier run")
+    saved = saved_file(download(first, append=False))
+
+    with pytest.raises(helpers.PolytopeError, match="Cannot append this result"):
+        download(second, append=True)
+    assert other.read_bytes() == b"from an earlier run"
+    assert saved.read_bytes() == encode(BODY, first)
+
+    download(first, append=True)
+    assert saved.read_bytes() == encode(BODY, first) * 2
+
+    saved.unlink()
+    download(second, append=True)
+
+
+def test_octet_stream_with_parameters_is_downloaded(server, tmp_path):
+    server.spec = Spec(BODY, content_type="application/octet-stream; charset=binary")
+
+    output_file = str(tmp_path / "result.bin")
+    manager()._download(get(server), output_file, append=False)
+
+    assert Path(output_file).read_bytes() == BODY
+
+
+@pytest.mark.parametrize("value, expected", [("true", True), ("False", False), ("0", False)])
+def test_client_accepts_the_same_boolean_spellings_as_the_environment(tmp_path, value, expected):
+    assert Client(config_path=tmp_path / "config", decompress=value).config.get()["decompress"] is expected
+
+
+def test_client_refuses_an_invalid_boolean(tmp_path):
+    with pytest.raises(ValueError, match="Invalid decompress value 'yes'"):
+        Client(config_path=tmp_path / "config", decompress="yes")
 
 
 @pytest.mark.parametrize("codec", CODECS)
