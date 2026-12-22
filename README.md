@@ -141,18 +141,14 @@ Unsafe or request-controlled headers are rejected case-insensitively. This inclu
 
 ### Compressed results
 
-A Polytope server may compress a result and serve it with a `Content-Encoding`. The client decodes the stream while downloading it, so the file on disk is the same whether the result travelled compressed or not. Two options control this:
+A Polytope server may compress a result. The client decompresses it while downloading, so the file on disk is the same either way. Two options control this:
 
 | Option | Values | Default | Meaning |
 | --- | --- | --- | --- |
-| `compression` | `auto`, `none`, `gzip`, `zstd` | `auto` | Codec advertised to the server. `auto` offers `zstd, gzip`, the codecs this client can decode, and falls back to `gzip` alone when the installed `urllib3` has no zstd decoder. `none` asks for uncompressed data. The codec a result is stored with is settled when the request is submitted, and an asynchronous `Result` remembers it so that its `download()` asks for the same one. |
-| `decompress` | `True`, `False` | `True` | Whether to decompress the result while downloading it. With `False` the compressed stream is saved as received and the suffix of the codec the server used (`.gz` or `.zst`) is appended to the output file name; a result that was not compressed keeps the name asked for. Results appended to one file this way must all be served with the same compression; otherwise the download fails. |
+| `compression` | `auto`, `none`, `gzip`, `zstd` | `auto` | Compression to ask the server for when submitting the request. `auto` offers `zstd` and `gzip`. |
+| `decompress` | `True`, `False` | `True` | With `False`, a compressed result is saved as received, with `.gz` or `.zst` added to the output file name. |
 
-A boolean option set through the environment, the `Client` constructor, `set_config` or a call accepts `true`, `1`, `false` and `0`, in any case, and refuses anything else, such as `yes`, instead of reading it as `False`. In the configuration file, write a YAML boolean.
-
-A result must be a clean stream: bytes after the end of a gzip or zstd stream make the download fail instead of being ignored.
-
-Both can be set per client, per call, in the configuration file, or through the environment:
+Both can be set per client, per call, in the configuration file, through the environment or on the command line:
 
 ```python
 from polytope.api import Client
@@ -173,15 +169,13 @@ export POLYTOPE_DECOMPRESS=False
 polytope retrieve mars request.yaml output.covjson --compression gzip --no-decompress  # writes output.covjson.gz
 ```
 
-zstd needs nothing installed by hand: `urllib3 >= 2.8.1` and `backports.zstd` (on Python before 3.14, which has `compression.zstd` in the standard library) are dependencies of this client, so every supported installation can decode zstd and `auto` advertises `zstd, gzip`.
+- **Pointers**: with `pointer = True`, whatever fetches the `location` has to decompress the result, so `auto` asks for uncompressed data. Ask for `gzip` or `zstd` explicitly if your downloader supports it; `contentLength` is then the compressed size. For a pointer from an asynchronous `Result`, submit with `compression = 'none'`.
+- **Appending**: with `decompress = False`, results appended to one file must all have the same compression, otherwise the download fails.
+- **Boolean options** given as text accept only `true`, `1`, `false` and `0`, in any case. In the configuration file, use a YAML boolean.
 
-`urllib3` 2.6 is the first version that decodes zstd with either of those two, and 2.8.1 fixes the decoding of gzip bodies made of several members, which is why that is the floor this client pins. `zstd` is only advertised when `urllib3` itself can decode it, which the client settles by asking `urllib3` which codecs it found decoders for: every response that is not a result (the JSON of a submission, a poll or an error) is decoded by `urllib3`, so a codec `urllib3` does not know would make those bodies unreadable. An installation that pushed `urllib3` below the pin therefore asks for `gzip` alone, with a warning.
+### Interrupted downloads
 
-Asking for `compression = 'zstd'` when `urllib3` cannot decode zstd is an error, and so is a result served with an encoding this client cannot decode (for example `br` or `deflate`): the client refuses rather than writing a file that is not what it claims to be.
-
-With `pointer = True` no data is downloaded, and whatever fetches the `location` has to decode the result itself. `auto` therefore asks for uncompressed data; ask for `gzip` or `zstd` explicitly if your downloader decodes `Content-Encoding`. The `contentLength` is then the size of the *compressed* result. The codec is settled at submission, so submit with `compression = 'none'` if you will ask an asynchronous `Result` for a pointer.
-
-An interrupted download resumes from the compressed byte offset and keeps decoding where it left off, with no temporary files. If the server ignores the `Range` request, the output file is rewound and the download starts again. A connection that delivers nothing for a minute counts as interrupted. The client gives up after 10 attempts in a row that bring no new data. If a download with `append = True` fails, the output file is cut back to what it held before.
+A download that is interrupted, or receives nothing for a minute, resumes where it stopped. The client gives up after 10 attempts in a row that bring no new data. If a download with `append = True` fails, the output file is cut back to what it held before.
 
 &nbsp;
 

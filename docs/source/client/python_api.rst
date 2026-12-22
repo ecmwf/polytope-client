@@ -42,15 +42,13 @@ Unsafe or request-controlled headers are rejected case-insensitively. This inclu
 Compressed results
 ------------------
 
-A Polytope server may compress a result and serve it with a ``Content-Encoding``. The client decodes the stream while downloading it, so the file on disk is the same whether the result travelled compressed or not.
-
-Two options control this, both settable per client, per call (``retrieve``, ``download``), in the configuration file, or through the environment (``POLYTOPE_COMPRESSION``, ``POLYTOPE_DECOMPRESS``):
+A Polytope server may compress a result. The client decompresses it while downloading, so the file on disk is the same either way. Two options control this. Both can be set per client, per call (``retrieve``, ``download``), in the configuration file, or through the environment (``POLYTOPE_COMPRESSION``, ``POLYTOPE_DECOMPRESS``):
 
 ``compression``
-   Codec advertised to the server: ``auto`` (default), ``none``, ``gzip`` or ``zstd``. ``auto`` offers ``zstd, gzip``, the codecs the client can decode, and falls back to ``gzip`` alone when the installed ``urllib3`` has no zstd decoder. The codec a result is stored with is settled when the request is submitted, and an asynchronous ``Result`` remembers it so that its ``download()`` asks for the same one.
+   Compression to ask the server for when submitting the request: ``auto`` (default; offers ``zstd`` and ``gzip``), ``none``, ``gzip`` or ``zstd``.
 
 ``decompress``
-   Whether to decompress the result while downloading it (``True``, default). With ``False`` the compressed stream is saved as received and the suffix of the codec the server used (``.gz`` or ``.zst``) is appended to the output file name; a result that was not compressed keeps the name asked for. Results appended to one file this way must all be served with the same compression; otherwise the download fails.
+   With ``False``, a compressed result is saved as received, with ``.gz`` or ``.zst`` added to the output file name. Results appended to one file this way must all have the same compression. Defaults to ``True``.
 
 .. code-block:: python
 
@@ -60,6 +58,4 @@ Two options control this, both settable per client, per call (``retrieve``, ``do
    c.retrieve('ecmwf-mars', request, 'output.grib', compression = 'none')
    c.retrieve('ecmwf-mars', request, 'output.covjson', decompress = False)  # writes output.covjson.gz or .zst
 
-zstd needs nothing installed by hand: ``urllib3 >= 2.8.1`` and ``backports.zstd`` (on Python before 3.14, which provides ``compression.zstd`` in the standard library) are dependencies of this client, so every supported installation can decode zstd. ``urllib3`` 2.6 is the first version that decodes zstd with either of those two, and 2.8.1 fixes the decoding of gzip bodies made of several members, which is why that is the floor this client pins. ``zstd`` is only advertised when ``urllib3`` itself can decode it, which the client settles by asking ``urllib3`` which codecs it found decoders for, because every response other than a result (the JSON of a submission, a poll or an error) is decoded by ``urllib3`` and not by this client; an installation that pushed ``urllib3`` below the pin asks for ``gzip`` alone, with a warning.
-
-A result served with an encoding the client cannot decode (for example ``br`` or ``deflate``), or ``zstd`` without a zstd decoder, is an error rather than a wrongly decoded file. With ``pointer = True`` whatever fetches the ``location`` has to decode the result itself, so ``auto`` asks for uncompressed data; ask for ``gzip`` or ``zstd`` explicitly if your downloader decodes ``Content-Encoding``. The ``contentLength`` is then the size of the compressed result. The codec is settled at submission, so submit with ``compression = 'none'`` if you will ask an asynchronous ``Result`` for a pointer.
+With ``pointer = True``, whatever fetches the ``location`` has to decompress the result, so ``auto`` asks for uncompressed data. Ask for ``gzip`` or ``zstd`` explicitly if your downloader supports it; ``contentLength`` is then the compressed size. For a pointer from an asynchronous ``Result``, submit with ``compression = 'none'``.
