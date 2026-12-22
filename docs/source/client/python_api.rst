@@ -38,3 +38,24 @@ Environment variable usage. The value of ``POLYTOPE_EXTRA_HEADERS`` must be a JS
 Administrators can use this with server-side mocking/debug features, for example to test role-dependent behaviour with ``Polytope-Mock-Roles: beta:viewer``.
 
 Unsafe or request-controlled headers are rejected case-insensitively. This includes authentication headers, cookies, hop-by-hop/protocol headers, content/range/checksum headers, and proxy/attribution IP headers. Blocked examples include ``Cookie``, ``Set-Cookie``, ``X-Forwarded-For``, ``X-Real-IP``, ``Forwarded``, and ``X-Proxy-Protocol-Addr``.
+
+Compressed results
+------------------
+
+A Polytope server may compress a result. The client decompresses it while downloading, so the file on disk is the same either way. Two options control this. Both can be set per client, per call (``retrieve``, ``download``), in the configuration file, or through the environment (``POLYTOPE_COMPRESSION``, ``POLYTOPE_DECOMPRESS``):
+
+``compression``
+   Compression to ask the server for when submitting the request: ``auto`` (default; offers ``zstd`` and ``gzip``), ``none``, ``gzip`` or ``zstd``.
+
+``decompress``
+   With ``False``, a compressed result is saved as received, with ``.gz`` or ``.zst`` added to the output file name. Results appended to one file this way must all have the same compression. Defaults to ``True``.
+
+.. code-block:: python
+
+   from polytope.api import Client
+
+   c = Client(compression='zstd')
+   c.retrieve('ecmwf-mars', request, 'output.grib', compression = 'none')
+   c.retrieve('ecmwf-mars', request, 'output.covjson', decompress = False)  # writes output.covjson.gz or .zst
+
+With ``pointer = True``, whatever fetches the ``location`` has to decompress the result, so ``auto`` asks for uncompressed data. Ask for ``gzip`` or ``zstd`` explicitly if your downloader supports it; ``contentLength`` is then the compressed size. For a pointer from an asynchronous ``Result``, submit with ``compression = 'none'``.

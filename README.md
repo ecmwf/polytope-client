@@ -10,34 +10,41 @@ This repository contains the source code and documentation of a Polytope client 
 > This software is **Incubating** and subject to ECMWF's guidelines on [Software Maturity](https://github.com/ecmwf/codex/raw/refs/heads/main/Project%20Maturity).
 
 &nbsp;
+
 ## 1. Installation
 
-Install the Polytope client with python3 (>= 3.6) and pip as follows:
+Install the Polytope client with python3 (>= 3.10) and pip as follows:
+
 ```bash
 python3 -m pip install --upgrade git+https://github.com/ecmwf-projects/polytope-client.git@master
 # make sure the installed polytope executable is added to your PATH if willing to use the CLI
 ```
 
 Or from PyPi (not yet available):
+
 ```bash
 python3 -m pip install polytope-client
 ```
 
 &nbsp;
+
 ## 2. Account creation
 
 In order to access the API, you must first obtain an account for the Polytope server you intend to operate with. Ask the server administrator.
 
 &nbsp;
+
 ## 3. API example
 
 If using a username and password as credentials (as opposed to EmailKey or Bearer credentials, also supported by Polytope) it is recommended to set your username and password as environment variables before starting python:
+
 ```bash
 export POLYTOPE_USERNAME=<your_account_name>
 export POLYTOPE_PASSWORD=<your_account_password>
 ```
 
 Start a python3 session to use the API.
+
 ```python
 #!/usr/bin/env python3
 
@@ -132,10 +139,50 @@ Administrators can use this with server-side mocking/debug features, for example
 
 Unsafe or request-controlled headers are rejected case-insensitively. This includes authentication headers, cookies, hop-by-hop/protocol headers, content/range/checksum headers, and proxy/attribution IP headers. Blocked examples include `Cookie`, `Set-Cookie`, `X-Forwarded-For`, `X-Real-IP`, `Forwarded`, and `X-Proxy-Protocol-Addr`.
 
+### Compressed results
+
+A Polytope server may compress a result. The client decompresses it while downloading, so the file on disk is the same either way. Two options control this:
+
+| Option | Values | Default | Meaning |
+| --- | --- | --- | --- |
+| `compression` | `auto`, `none`, `gzip`, `zstd` | `auto` | Compression to ask the server for when submitting the request. `auto` offers `zstd` and `gzip`. |
+| `decompress` | `True`, `False` | `True` | With `False`, a compressed result is saved as received, with `.gz` or `.zst` added to the output file name. |
+
+Both can be set per client, per call, in the configuration file, through the environment or on the command line:
+
+```python
+from polytope.api import Client
+
+c = Client(compression='zstd')                       # for every request of this client
+c.retrieve('ecmwf-mars', request, 'output.grib', compression = 'none')
+c.retrieve('ecmwf-mars', request, 'output.covjson', decompress = False)  # writes output.covjson.gz or .zst
+```
+
+```yaml
+compression: zstd
+decompress: true
+```
+
+```bash
+export POLYTOPE_COMPRESSION=zstd
+export POLYTOPE_DECOMPRESS=False
+polytope retrieve mars request.yaml output.covjson --compression gzip --no-decompress  # writes output.covjson.gz
+```
+
+- **Pointers**: with `pointer = True`, whatever fetches the `location` has to decompress the result, so `auto` asks for uncompressed data. Ask for `gzip` or `zstd` explicitly if your downloader supports it; `contentLength` is then the compressed size. For a pointer from an asynchronous `Result`, submit with `compression = 'none'`.
+- **Appending**: with `decompress = False`, results appended to one file must all have the same compression, otherwise the download fails.
+- **Boolean options** given as text accept only `true`, `1`, `false` and `0`, in any case. In the configuration file, use a YAML boolean.
+
+### Interrupted downloads
+
+A download that is interrupted, or receives nothing for a minute, resumes where it stopped. The client gives up after 10 attempts in a row that bring no new data. If a download with `append = True` fails, the output file is cut back to what it held before.
+
 &nbsp;
+
 ## 4. CLI example
 
 You can check the documentation of the CLI as follows.
+
 ```bash
 polytope -h
 ```
@@ -201,6 +248,7 @@ polytope revoke all
 ```
 
 The following dialog shows an overview of the syntax of the CLI:
+
 ```bash
 
 # High-level user commands
@@ -241,11 +289,13 @@ polytope list credentials
 
 polytope retrieve <collection_name> <data.yaml> [<output_file>] [-A|--async] 
                             [-m|--max-attempts] [-P|--attempt-period] 
-                            [--append] [--pointer] [--global opts ...]
+                            [--append] [--pointer] [--compression auto|none|gzip|zstd]
+                            [--decompress|--no-decompress] [--global opts ...]
 
 polytope retrieve <collection_name> -e <inline_request> [<output_file>] [-A|--async]
                             [-m|--max-attempts] [-P|--attempt-period] 
-                            [--append] [--pointer] [--global opts ...]
+                            [--append] [--pointer] [--compression auto|none|gzip|zstd]
+                            [--decompress|--no-decompress] [--global opts ...]
 
 example of an inline request:
 
@@ -267,7 +317,8 @@ polytope login [<username>] [--login-password] [--key-type] [--global-opts ...]
 
 polytope download <request_id> [<output_file>] [-A|--async] [-m|--max-attempts] 
                             [-P|--attempt-period] [--append] [--pointer] 
-                            [--global opts ...]
+                            [--compression auto|none|gzip|zstd]
+                            [--decompress|--no-decompress] [--global opts ...]
 
 polytope archive <collection_name> <metadata.yaml> <input_url> [-m|--max-attempts] 
                             [-P|--attempt-period] [-A|--async] [--global opts ...]
@@ -275,7 +326,6 @@ polytope archive <collection_name> <metadata.yaml> <input_url> [-m|--max-attempt
 polytope upload <request_id> <input_url> [-A|--async] [-m|--max-attempts]
                             [-P|--attempt-period] [--global opts ...]
 ```
-
 
 ## Acknowledgements
 

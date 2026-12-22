@@ -16,8 +16,19 @@
 # granted to it by virtue of its status as an intergovernmental organisation nor
 # does it submit to any jurisdiction.
 
+import os
 import tempfile
+
+import pytest
 
 
 class ValueStorage:
     config_path = tempfile.gettempdir()
+
+
+@pytest.fixture(autouse=True)
+def without_polytope_environment(monkeypatch):
+    """Keep POLYTOPE_* variables of the shell out of the clients under test."""
+    for name in list(os.environ):
+        if name.startswith("POLYTOPE_"):
+            monkeypatch.delenv(name, raising=False)

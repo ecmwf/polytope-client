@@ -17,6 +17,7 @@
 # does it submit to any jurisdiction.
 
 import collections
+import contextlib
 import copy
 import hashlib
 import logging
@@ -28,22 +29,68 @@ import time
 from pathlib import Path
 
 import requests
+import urllib3
 import yaml
 from tqdm import tqdm
 
-from . import helpers
+from . import encoding, helpers
 from .Result import Result
+
+#: Exceptions after which a download is resumed.
+DOWNLOAD_INTERRUPTIONS = (
+    requests.exceptions.ChunkedEncodingError,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.SSLError,
+    requests.exceptions.Timeout,
+    urllib3.exceptions.ProtocolError,
+    urllib3.exceptions.ReadTimeoutError,
+    urllib3.exceptions.SSLError,
+    ConnectionError,
+)
+
+
+@contextlib.contextmanager
+def _undo_append_on_failure(path, base_size):
+    """Cut 'path' back to 'base_size' if the block fails; enter it before opening the file."""
+    try:
+        yield
+    except BaseException:
+        if os.path.exists(path) and os.path.getsize(path) > base_size:
+            os.truncate(path, base_size)
+        raise
 
 
 class RequestManager:
+    # Attempts in a row that bring no new data before a download is given up
+    _http_max_attempts = 10
+    _new_attempt_period = 10
+    # Seconds; has to exceed the long poll of the server
+    _read_timeout = 60
+    _download_chunk_size = 64 * 1024
+
     def __init__(self, config, auth, coll_visitor, logger=None):
         self.config = config
         self.auth = auth
         self.coll_visitor = coll_visitor
+        # path -> (saved path, codec)
+        self._saved_as_received = {}
         if logger:
             self._logger = logger
         else:
             self._logger = logging.getLogger(__name__)
+
+    def _compression_option(self, compression=None, pointer=False):
+        if compression is None:
+            compression = self.config.get().get("compression", encoding.AUTO)
+        if pointer and str(compression).strip().lower() == encoding.AUTO:
+            # Whoever fetches the location decodes the result, not this client.
+            return encoding.NONE
+        return compression
+
+    def _decompress_option(self, decompress=None):
+        if decompress is None:
+            decompress = self.config.get().get("decompress", True)
+        return helpers.normalize_boolean("decompress", decompress)
 
     # GET /api/v1/requests
     # GET /api/v1/requests/<collection_id>
@@ -173,6 +220,8 @@ class RequestManager:
         attempt_period=0.1,
         append=False,
         pointer=False,
+        compression=None,
+        decompress=None,
     ):
         """
         Request retrieval of data.
@@ -299,11 +348,27 @@ class RequestManager:
         :param pointer: Whether to return the data as a logical representation
         in the format {'location': <URL>, 'contentLength': <number_of_bytes>}
         (pointer = True) or to download the data onto a file (pointer = False;
-        default).
+        default). When the server stores the result compressed, the reported
+        'contentLength' is the size of the compressed data.
         :type pointer: bool
+        :param compression: Codec to ask the server to compress the result
+        with: 'auto' (default; the best codec this client can decode, which is
+        'zstd, gzip' on any supported installation), 'none', 'gzip' or 'zstd'.
+        The codec is fixed when the request is submitted. With pointer = True,
+        'auto' asks for uncompressed data.
+        Defaults to the value of the 'compression' configuration item.
+        :type compression: str
+        :param decompress: Whether to decompress the result while downloading
+        it (True; default) or to save the compressed stream as received, with a
+        '.gz' or '.zst' suffix appended to the output file name (False).
+        Defaults to the value of the 'decompress' configuration item.
+        :type decompress: bool
         :returns: None
         """
         situation = "trying to submit a retrieval request"
+        compression = self._compression_option(compression, pointer)
+        accept_encoding = encoding.accept_encoding_header(compression, situation=situation, logger=self._logger)
+        decompress = self._decompress_option(decompress)
 
         # replaced_level = helpers.lower_stream_handler_level(self._logger)
         # helpers.lower_stream_handler_level(self._logger)
@@ -345,7 +410,13 @@ class RequestManager:
             self._logger.info(message)
 
             url = self.config.get_url("requests", collection_id=collection)
-            headers = self.config.request_headers({"Authorization": ", ".join(self.auth.get_auth_headers())})
+            headers = self.config.request_headers(
+                {
+                    "Authorization": ", ".join(self.auth.get_auth_headers()),
+                    # The server fixes the codec of the result at submit time.
+                    "Accept-Encoding": accept_encoding,
+                }
+            )
             method = "post"
             expected_responses = [requests.codes.ok, requests.codes.accepted, requests.codes.no_content]
             # also requests.codes.other, implicitly handled by requests
@@ -388,7 +459,7 @@ class RequestManager:
                     request_results.append(result)
                 else:
                     self._logger.info("The data is immediately available for download")
-                    result_file = self._download(response, output_file, append)
+                    result_file = self._download(response, output_file, append, decompress=decompress)
                     if not output_file:
                         output_file = result_file
                     append = True
@@ -433,10 +504,20 @@ class RequestManager:
                     )
                     if warning not in warnings:
                         warnings.append(warning)
-                request_results[i] = Result(request_url, output_file, append, self)
+                request_results[i] = Result(
+                    request_url, output_file, append, self, decompress=decompress, compression=compression
+                )
             else:
                 request_results[i] = self.download(
-                    request_id, output_file, asynchronous, max_attempts, attempt_period, append, pointer
+                    request_id,
+                    output_file,
+                    asynchronous,
+                    max_attempts,
+                    attempt_period,
+                    append,
+                    pointer,
+                    compression=compression,
+                    decompress=decompress,
                 )
 
             append = True
@@ -446,110 +527,401 @@ class RequestManager:
 
         return request_results
 
-    def _download_to_file(self, response, output_file, append):
+    def _download_to_file(self, response, output_file, append, decompress=True):
+        """Stream the body of 'response' into 'output_file'.
+
+        Content-Length and byte ranges refer to the bytes as received, before
+        decoding, so those are what is counted. The decoder keeps its state
+        across a resume.
+        """
         situation = "trying to download data"
-        output_file = os.path.abspath(output_file)
+        output_file = os.path.abspath(os.path.expanduser(output_file))
+        codec = encoding.content_encoding_codec(response.headers.get("Content-Encoding"), situation=situation)
+
+        buffered = getattr(response, "_content", None)
+        if isinstance(buffered, (bytes, bytearray)):
+            return self._write_buffered_body(bytes(buffered), output_file, append, codec, decompress)
+
+        if not decompress:
+            requested_file = output_file
+            output_file = encoding.add_suffix(output_file, codec)
+            if append:
+                try:
+                    self._check_same_codec(requested_file, codec, situation)
+                except helpers.PolytopeError:
+                    response.close()
+                    raise
+            self._saved_as_received[requested_file] = self._saved_as_received[output_file] = (output_file, codec)
+            if codec != encoding.IDENTITY:
+                self._logger.info("Saving the %s-compressed data as received, without decompressing it" % codec)
+
+        content_length = self._content_length(response)
+        if content_length is None:
+            self._logger.debug("No Content-Length in the response; reading until the end of the stream")
+
         self._logger.info("Saving data into {}...".format(output_file))
         start = time.time()
-        data_downloaded = False
-        total_received = 0
-        if append:
-            mode = "ab"
-        else:
-            mode = "wb"
+        mode = "ab" if append else "wb"
+        base_size = os.path.getsize(output_file) if append and os.path.exists(output_file) else 0
+        decoder = encoding.make_decoder(codec) if decompress and codec != encoding.IDENTITY else None
+        received_bytes = 0
+        decoded_written = 0
+        furthest = 0
         attempts = 1
-        http_max_attempts = 10
-        new_attempt_period = 10
-        # hash_md5 = hashlib.md5()
-        content_length = int(response.headers["Content-Length"])
-        # checksum = response.headers['Content-MD5']
-        while not data_downloaded:
-            try:
-                with tqdm(
-                    total=content_length,
-                    unit_scale=True,
-                    unit_divisor=1024,
-                    unit="B",
-                    disable=self.config.get()["quiet"],
-                    leave=False,
-                ) as pbar:
-                    pbar.update(total_received)
-                    with open(output_file, mode) as output_handler:
-                        for chunk in response.iter_content(chunk_size=1024):
-                            if chunk:
-                                output_handler.write(chunk)
-                                # hash_md5.update(chunk)
-                                total_received += len(chunk)
-                                pbar.update(len(chunk))
-            except requests.exceptions.ConnectionError as e:
-                self._logger.warning("Download interrupted: " + str(e))
-            finally:
-                response.close()
+        http_max_attempts = self._http_max_attempts
+        new_attempt_period = self._new_attempt_period
 
-            if total_received >= content_length:
-                data_downloaded = True
-                self._logger.info("Data downloaded successfully")
-                break
+        with (
+            _undo_append_on_failure(output_file, base_size) if append else contextlib.nullcontext(),
+            open(output_file, mode) as output_handler,
+            tqdm(
+                total=content_length,
+                unit_scale=True,
+                unit_divisor=1024,
+                unit="B",
+                disable=self.config.get()["quiet"],
+                leave=False,
+            ) as pbar,
+        ):
+            while True:
+                interruption = None
+                try:
+                    for chunk in self._iter_received(response, codec, situation):
+                        if not chunk:
+                            continue
+                        received_bytes += len(chunk)
+                        if decoder is None:
+                            output_handler.write(chunk)
+                            decoded_written += len(chunk)
+                        else:
+                            for piece in self._decode_pieces(decoder, chunk, situation):
+                                output_handler.write(piece)
+                                decoded_written += len(piece)
+                        pbar.update(len(chunk))
+                except DOWNLOAD_INTERRUPTIONS as error:
+                    interruption = error
+                    self._logger.warning("Download interrupted: " + str(error))
+                finally:
+                    response.close()
 
-            self._logger.warning(
-                ("Download incomplete, downloaded %s " + "byte(s) out of %s") % (total_received, content_length)
-            )
+                if content_length is not None and received_bytes > content_length:
+                    e = helpers.PolytopeError(situation)
+                    e.description = "Download failed: received %s of %s bytes (Content-Length)" % (
+                        received_bytes,
+                        content_length,
+                    )
+                    raise e
 
-            method = response.request.method.lower()
-            url = response.request.url
-            headers = response.request.headers
-            # json = response.request.json()
+                # An error raised after the last announced byte does not matter.
+                verified = content_length is not None and received_bytes == content_length
+                if (interruption is None or verified) and self._download_complete(
+                    decoder, received_bytes, content_length
+                ):
+                    if decoder is not None:
+                        tail = self._flush_decoder(decoder, situation)
+                        if tail:
+                            output_handler.write(tail)
+                            decoded_written += len(tail)
+                    self._logger.info("Data downloaded successfully")
+                    break
 
-            attempts += 1
-            if attempts > http_max_attempts:
-                e = helpers.GivenUpDownloadError(
-                    situation=situation,
-                    url=url,
-                    method=method,
-                    request_content={"headers": headers},  # , 'json': json},
-                    attempts=http_max_attempts,
+                # The object on the server is truncated: retrying cannot help.
+                if verified and decoder is not None and decoder.verifies_end_of_stream and not decoder.eof:
+                    e = helpers.PolytopeError(situation)
+                    e.description = "Download failed: all %s bytes received but the %s stream has no end marker" % (
+                        content_length,
+                        decoder.codec,
+                    )
+                    raise e
+
+                method = response.request.method.lower()
+                url = response.request.url
+                headers = dict(response.request.headers)
+
+                if received_bytes > furthest:
+                    furthest = received_bytes
+                    attempts = 1
+                attempts += 1
+
+                if attempts > http_max_attempts:
+                    e = helpers.GivenUpDownloadError(
+                        situation=situation,
+                        url=url,
+                        method=method,
+                        request_content={"headers": headers},
+                        attempts=http_max_attempts,
+                    )
+                    raise e
+
+                self._logger.warning(
+                    "Download interrupted after %s of %s bytes; retrying in %s s"
+                    % (
+                        received_bytes,
+                        "unknown" if content_length is None else content_length,
+                        new_attempt_period,
+                    )
                 )
-                raise e
+                time.sleep(new_attempt_period)
 
-            mode = "ab"
-            self._logger.warning("Sleeping %s seconds" % new_attempt_period)
-            time.sleep(new_attempt_period)
-            total_received = os.path.getsize(output_file)
-            headers["Range"] = "bytes=%d-" % (total_received)
-            self._logger.warning("Resuming download at byte %s" % total_received)
+                resuming = content_length is not None and received_bytes > 0
+                if resuming:
+                    headers["Range"] = "bytes=%d-" % received_bytes
+                    if codec == encoding.IDENTITY:
+                        self._logger.warning("Resuming download from byte %s of %s" % (received_bytes, content_length))
+                    else:
+                        self._logger.warning(
+                            "Resuming download from byte %s of %s of the compressed stream"
+                            % (received_bytes, content_length)
+                        )
+                else:
+                    headers.pop("Range", None)
+                    self._logger.warning("Restarting the download from the beginning")
 
-            expected_responses = [requests.codes.ok]
-            response.close()
-            response, _ = helpers.try_request(
-                method,
-                situation=situation,
-                expected=expected_responses,
-                logger=self._logger,
-                stream=True,
-                url=url,
-                headers=headers,
-                skip_tls=self.config.get()["skip_tls"],  # , json = json
-            )
+                response = self._request_result(method, situation, url, headers, resuming)
 
-        e = helpers.PolytopeError(situation)
-        if total_received != content_length:
-            e.description = ("Download failed: downloaded %s byte(s) out of " + "%s") % (total_received, content_length)
-            raise e
+                resumed = resuming and self._range_honoured(response, received_bytes, content_length)
+                if resuming and not resumed:
+                    self._logger.warning(
+                        "The server did not continue the data where the Range asked it to; "
+                        + "discarding the %s byte(s) already written" % decoded_written
+                    )
+                if not resumed and not self._is_whole_body(response):
+                    response.close()
+                    headers.pop("Range", None)
+                    self._logger.warning("Requesting the whole result again, without a Range")
+                    response = self._request_result(method, situation, url, headers, False)
+                    if not self._is_whole_body(response):
+                        response.close()
+                        e = helpers.PolytopeError(situation)
+                        e.description = (
+                            "Download failed: the server answers a request for the whole result with a part of it"
+                        )
+                        raise e
+                if not resumed:
+                    # The new body may differ in length and encoding.
+                    new_codec = encoding.content_encoding_codec(
+                        response.headers.get("Content-Encoding"), situation=situation
+                    )
+                    if not decompress and new_codec != codec:
+                        e = helpers.PolytopeError(situation)
+                        e.description = (
+                            "Download failed: the result is now served as %s instead of %s, " % (new_codec, codec)
+                            + "which the file being saved as received no longer matches; "
+                            + "download it again"
+                        )
+                        raise e
+                    codec = new_codec
+                    content_length = self._content_length(response)
+                    decoder, received_bytes, decoded_written = self._restart_download(
+                        output_handler, pbar, base_size, codec, decompress, content_length
+                    )
 
         elapsed = time.time() - start
+        if decompress and codec != encoding.IDENTITY:
+            ratio = (float(decoded_written) / received_bytes) if received_bytes else 0.0
+            self._logger.info(
+                "Data saved: %s (received %s, %s, compression ratio %.2f)"
+                % (
+                    helpers.bytes_to_string(decoded_written),
+                    helpers.bytes_to_string(received_bytes),
+                    codec,
+                    ratio,
+                )
+            )
+        else:
+            self._logger.info("Data saved: %s" % helpers.bytes_to_string(decoded_written))
         if elapsed:
-            self._logger.info(("Download rate %s/s") % helpers.bytes_to_string(content_length / elapsed))
-
-        # if hash_md5.hexdigest() != checksum:
-        #    e = helpers.PolytopeError(situation)
-        #    e.description = ("Download failed: checksum of downloaded data " +
-        #        "does not match the expected checksum.")
-        #    raise e
+            self._logger.info("Download rate %s/s (received bytes)" % helpers.bytes_to_string(received_bytes / elapsed))
 
         self._logger.info("Data saved successfully into " + output_file)
         return output_file
 
-    def _download(self, response, output_file, append, request_id=None):
+    def _check_same_codec(self, requested_file, codec, situation):
+        """Refuse to append a result saved as received to one saved in another codec."""
+        saved_file, saved_codec = self._saved_as_received.get(requested_file, (None, codec))
+        if saved_codec == codec or not os.path.exists(saved_file):
+            return
+        names = {encoding.IDENTITY: "uncompressed", encoding.GZIP: "gzip", encoding.ZSTD: "zstd"}
+        e = helpers.PolytopeError(situation)
+        e.description = (
+            "Cannot append this result (%s) to the one already saved in %s (%s): with decompress=False, "
+            % (names[codec], saved_file, names[saved_codec])
+            + "results that go to one file must all be served with the same compression. "
+            + "Use decompress=True, submit with compression='none', or save each result to its own file"
+        )
+        raise e
+
+    def _content_length(self, response):
+        """The Content-Length of a response, or None when it is absent or malformed."""
+        value = response.headers.get("Content-Length")
+        if value is None:
+            return None
+        try:
+            length = int(str(value).strip())
+        except ValueError:
+            length = -1
+        if length < 0:
+            self._logger.warning(
+                "The server announced a Content-Length of '%s', which is not a byte count; " % value
+                + "reading until the end of the stream instead"
+            )
+            return None
+        return length
+
+    def _request_result(self, method, situation, url, headers, resuming):
+        try:
+            response, _ = helpers.try_request(
+                method,
+                situation=situation,
+                expected=[requests.codes.ok, requests.codes.partial_content],
+                logger=self._logger,
+                stream=True,
+                url=url,
+                headers=headers,
+                skip_tls=self.config.get()["skip_tls"],
+                timeout=self._read_timeout,
+                result_body=True,
+            )
+        except helpers.HTTPResponseError as error:
+            # The object became shorter than the offset asked for.
+            if resuming and error.response.status_code == requests.codes.requested_range_not_satisfiable:
+                return error.response
+            raise
+        return response
+
+    def _is_whole_body(self, response):
+        """Whether a response carries the entire object, rather than a part of it."""
+        if response.status_code == requests.codes.ok:
+            return True
+        if response.status_code != requests.codes.partial_content:
+            return False
+        parsed = self._parse_content_range(response.headers.get("Content-Range"))
+        if parsed is None:
+            return False
+        start, end, total = parsed
+        return start == 0 and end is not None and total is not None and end + 1 == total
+
+    def _range_honoured(self, response, received_bytes, content_length):
+        """Whether a response continues the same object at the byte asked for."""
+        if response.status_code != requests.codes.partial_content:
+            return False
+        header = response.headers.get("Content-Range")
+        parsed = self._parse_content_range(header)
+        if parsed is None:
+            self._logger.warning(
+                "The server answered the Range request with a 206 but no readable "
+                + "Content-Range (%s)" % ("absent" if header is None else header)
+            )
+            return False
+        start, _, total = parsed
+        if start != received_bytes:
+            self._logger.warning(
+                "The server answered the Range request at byte %s with the bytes from %s" % (received_bytes, start)
+            )
+            return False
+        if total is not None and content_length is not None and total != content_length:
+            self._logger.warning(
+                "The server now reports %s byte(s) in total, instead of the %s first announced"
+                % (total, content_length)
+            )
+            return False
+        return True
+
+    @staticmethod
+    def _parse_content_range(value):
+        """Read 'bytes <start>-<end>/<total>' as (start, end, total), or None if unreadable."""
+        if not value:
+            return None
+        text = str(value).strip()
+        if not text.lower().startswith("bytes"):
+            return None
+        span, _, total_text = text[len("bytes") :].strip().partition("/")
+        first, _, last = span.partition("-")
+        try:
+            start = int(first.strip())
+        except ValueError:
+            return None
+        try:
+            end = int(last.strip())
+        except ValueError:
+            end = None
+        total_text = total_text.strip()
+        try:
+            total = int(total_text)
+        except ValueError:
+            total = None
+        return start, end, total
+
+    def _iter_received(self, response, codec, situation):
+        """Iterate over the body before decoding, which iter_content() would do."""
+        raw = getattr(response, "raw", None)
+        if raw is not None and hasattr(raw, "stream"):
+            return raw.stream(self._download_chunk_size, decode_content=False)
+        if codec != encoding.IDENTITY:
+            e = helpers.BugError(situation=situation)
+            e.description = "Cannot read the undecoded %s-encoded body of this HTTP response" % codec
+            raise e
+        return response.iter_content(chunk_size=self._download_chunk_size)
+
+    def _decode_pieces(self, decoder, chunk, situation):
+        """Yield the decoded slices of one received chunk, one write at a time."""
+        pieces = decoder.pieces(chunk)
+        while True:
+            try:
+                piece = next(pieces)
+            except StopIteration:
+                return
+            except Exception as error:
+                raise self._decode_error(decoder, error, situation) from error
+            yield piece
+
+    def _flush_decoder(self, decoder, situation):
+        try:
+            return decoder.flush()
+        except Exception as error:
+            raise self._decode_error(decoder, error, situation) from error
+
+    @staticmethod
+    def _decode_error(decoder, error, situation):
+        e = helpers.PolytopeError(situation)
+        e.description = "Download failed: the %s data received from the server could not be decoded (%s)" % (
+            decoder.codec,
+            error,
+        )
+        return e
+
+    @staticmethod
+    def _download_complete(decoder, received_bytes, content_length):
+        if content_length is not None and received_bytes != content_length:
+            return False
+        if decoder is not None and decoder.verifies_end_of_stream and not decoder.eof:
+            return False
+        return True
+
+    @staticmethod
+    def _restart_download(output_handler, pbar, base_size, codec, decompress, content_length):
+        """Drop everything downloaded so far and start the decoding over."""
+        output_handler.flush()
+        output_handler.truncate(base_size)
+        output_handler.seek(base_size)
+        pbar.reset(total=content_length)
+        pbar.total = content_length
+        decoder = encoding.make_decoder(codec) if decompress and codec != encoding.IDENTITY else None
+        return decoder, 0, 0
+
+    def _write_buffered_body(self, body, output_file, append, codec, decompress):
+        if codec != encoding.IDENTITY and not decompress:
+            self._logger.warning(
+                "The %s-encoded body had already been decoded by the HTTP library; " % codec
+                + "saving the decompressed data instead"
+            )
+        with open(output_file, "ab" if append else "wb") as output_handler:
+            output_handler.write(body)
+        self._logger.info("Data saved: %s" % helpers.bytes_to_string(len(body)))
+        self._logger.info("Data saved successfully into " + output_file)
+        return output_file
+
+    def _download(self, response, output_file, append, request_id=None, decompress=True):
         situation = "trying to download data"
 
         content_type = response.headers.get("Content-Type", None)
@@ -558,40 +930,22 @@ class RequestManager:
             e = helpers.BugError(situation=situation)
             e.description = "Content-Type header not found in the response"
             raise e
-        if content_type == "application/prs.coverage+json":
+        extension = helpers.RESULT_FILE_EXTENSIONS.get(helpers.media_type(content_type))
+        if extension:
             if not output_file:
                 self._logger.info(
                     "Parameter 'output_file' not " + "provided, proceeding to save data into a " + "temporary file..."
                 )
                 if request_id:
-                    output_file = request_id + ".covjson"
+                    output_file = request_id + extension
                 else:
                     random_id = "".join(random.choices(string.ascii_letters + string.digits, k=16))
-                    output_file = "tmp" + random_id + ".covjson"
-            return self._download_to_file(response, output_file, append)
-        elif content_type == "application/octet-stream":
+                    output_file = "tmp" + random_id + extension
+            return self._download_to_file(response, output_file, append, decompress=decompress)
+        elif helpers.media_type(content_type) == "application/octet-stream":
             if output_file:
-                output_file = os.path.expanduser(output_file)
-                if append:
-                    mode = "ab"
-                else:
-                    mode = "wb"
-                with open(output_file, mode) as output_file_handler:
-                    output_file_handler.write(response.content)
-                self._logger.info("Data (" + content_type + ") saved successfully into " + output_file)
-                return output_file
+                return self._download_to_file(response, output_file, append, decompress=decompress)
             return response.content
-        elif content_type == "application/x-grib":
-            if not output_file:
-                self._logger.info(
-                    "Parameter 'output_file' not " + "provided, proceeding to save data into a " + "temporary file..."
-                )
-                if request_id:
-                    output_file = request_id + ".grib"
-                else:
-                    random_id = "".join(random.choices(string.ascii_letters + string.digits, k=16))
-                    output_file = "tmp" + random_id + ".grib"
-            return self._download_to_file(response, output_file, append)
         else:
             e = helpers.BugError(situation=situation)
             e.description = "Received unsupported content type: " + content_type
@@ -609,6 +963,8 @@ class RequestManager:
         attempt_period=0.03,
         append=False,
         pointer=False,
+        compression=None,
+        decompress=None,
     ):
         """
         Download data of a request.
@@ -644,14 +1000,31 @@ class RequestManager:
         :param pointer: Whether to return the data as a logical representation
         in the format {'location': <URL>, 'contentLength': <number_of_bytes>}
         (pointer = True) or to download the data onto a file (pointer = False;
-        default).
+        default). When the server stores the result compressed, the reported
+        'contentLength' is the size of the compressed data.
         :type pointer: bool
+        :param compression: Codec advertised to the server: 'auto' (default;
+        the best codec this client can decode, which is 'zstd, gzip' on any
+        supported installation), 'none', 'gzip' or 'zstd'.
+        Results stored by the server keep the codec asked for at submission.
+        With pointer = True, 'auto' asks for uncompressed data.
+        Defaults to the value of the 'compression' configuration item.
+        :type compression: str
+        :param decompress: Whether to decompress the result while downloading
+        it (True; default) or to save the compressed stream as received, with a
+        '.gz' or '.zst' suffix appended to the output file name (False).
+        Defaults to the value of the 'decompress' configuration item.
+        :type decompress: bool
         :returns: None
         """
         if not max_attempts:
             max_attempts = float("inf")
 
         situation = "trying to download data"
+        accept_encoding = encoding.accept_encoding_header(
+            self._compression_option(compression, pointer), situation=situation, logger=self._logger
+        )
+        decompress = self._decompress_option(decompress)
 
         data_ready = False
         status = None
@@ -666,7 +1039,12 @@ class RequestManager:
             request_id = url.split("/")[-1]
         else:
             url = self.config.get_url("requests", request_id=request_id)
-        headers = self.config.request_headers({"Authorization": ", ".join(self.auth.get_auth_headers())})
+        headers = self.config.request_headers(
+            {
+                "Authorization": ", ".join(self.auth.get_auth_headers()),
+                "Accept-Encoding": accept_encoding,
+            }
+        )
         method = "get"
         expected_responses = [requests.codes.ok, requests.codes.accepted]
         # requests will handle automatically requests.codes.other
@@ -689,6 +1067,7 @@ class RequestManager:
                 url=url,
                 headers=headers,
                 skip_tls=self.config.get()["skip_tls"],
+                timeout=self._read_timeout,
                 session=s,
             )
             if response.status_code == requests.codes.ok:
@@ -722,11 +1101,12 @@ class RequestManager:
                 "contentLength": response.headers.get("Content-Length"),
                 "contentType": response.headers.get("Content-Type"),
             }
+            response.close()
             if self.config._cli:
                 print(pprint.pformat(result))
             return result
 
-        return self._download(response, output_file, append, request_id)
+        return self._download(response, output_file, append, request_id, decompress=decompress)
 
     # POST /api/v1/requests/<collection> with verb = archive
     def archive(
