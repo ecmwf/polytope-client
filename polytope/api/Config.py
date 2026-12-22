@@ -472,6 +472,10 @@ class Config:
                 value = helpers.parse_extra_headers_json(value)
             value = helpers.normalize_extra_headers(value)
             print_value = "**hidden**" if value else {}
+        elif key == "compression":
+            value = helpers.normalize_compression(value)
+        elif key in self.boolean_config_items:
+            value = helpers.normalize_boolean(key, value)
 
         self.session_config[key] = value
         self.update_loggers()

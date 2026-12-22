@@ -349,9 +349,8 @@ class RequestManager:
         :returns: None
         """
         situation = "trying to submit a retrieval request"
-        accept_encoding = encoding.accept_encoding_header(
-            self._compression_option(compression), situation=situation, logger=self._logger
-        )
+        compression = self._compression_option(compression)
+        accept_encoding = encoding.accept_encoding_header(compression, situation=situation, logger=self._logger)
         decompress = self._decompress_option(decompress)
 
         # replaced_level = helpers.lower_stream_handler_level(self._logger)
@@ -604,7 +603,7 @@ class RequestManager:
                     decoder, received_bytes, content_length
                 ):
                     if decoder is not None:
-                        tail = self._decode(decoder, b"", situation, flush=True)
+                        tail = self._flush_decoder(decoder, situation)
                         if tail:
                             output_handler.write(tail)
                             decoded_written += len(tail)
@@ -838,9 +837,9 @@ class RequestManager:
                 raise self._decode_error(decoder, error, situation) from error
             yield piece
 
-    def _decode(self, decoder, chunk, situation, flush=False):
+    def _flush_decoder(self, decoder, situation):
         try:
-            return decoder.flush() if flush else decoder.decompress(chunk)
+            return decoder.flush()
         except Exception as error:
             raise self._decode_error(decoder, error, situation) from error
 

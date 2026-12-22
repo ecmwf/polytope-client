@@ -109,6 +109,8 @@ class Spec:
         resumed_content_type=None,
         duplicate_content_length=False,
         range_status=None,
+        drop_always=False,
+        range_total=None,
     ):
         self.payload = payload
         self.content_encoding = content_encoding
@@ -137,6 +139,10 @@ class Spec:
         #: Refuse any Range request with this status, the way a store answers a
         #: range at or past the end of the object with a 416.
         self.range_status = range_status
+        #: Hang up on every request, not only the first.
+        self.drop_always = drop_always
+        #: Total reported in the Content-Range of a 206, instead of the real one.
+        self.range_total = range_total
 
 
 class RecordingServer(ThreadingHTTPServer):
@@ -176,11 +182,14 @@ class Handler(BaseHTTPRequestHandler):
         server = cast(RecordingServer, self.server)
         spec = server.spec
         self._record("get")
+        if spec.range_status and self.headers.get("Range"):
+            self._send_range_refusal(spec.range_status, len(spec.payload))
+            return
         if spec.encode_per_accept_encoding:
             self._send_encoded_like_the_frontend(spec)
             return
         first_get = len([item for item in server.received if item["method"] == "get"]) == 1
-        drop_after = spec.drop_after if first_get else None
+        drop_after = spec.drop_after if first_get or spec.drop_always else None
 
         payload = spec.payload
         content_encoding = spec.content_encoding
@@ -212,7 +221,7 @@ class Handler(BaseHTTPRequestHandler):
             if partial:
                 self.send_header(
                     "Content-Range",
-                    "bytes %d-%d/%d" % (start, len(payload) - 1, len(payload)),
+                    "bytes %d-%d/%d" % (start, len(payload) - 1, spec.range_total or len(payload)),
                 )
             self.end_headers()
             self.wfile.write(body if drop_after is None else body[:drop_after])
@@ -666,6 +675,91 @@ def test_a_complete_body_is_never_resumed_into_a_416(server, tmp_path):
     assert saved_file(result).read_bytes() == BODY
     assert len(server.received) == 1
     assert all("range" not in request for request in server.received)
+
+
+def test_download_gives_up_after_the_maximum_attempts(server, tmp_path):
+    server.spec = Spec(BODY, drop_after=len(BODY) // 4, drop_always=True)
+
+    output_file = str(tmp_path / "result.covjson")
+    with pytest.raises(helpers.GivenUpDownloadError):
+        manager()._download_to_file(get(server), output_file, append=False)
+
+    assert len(server.received) == 3
+
+
+def test_resume_whose_content_range_total_disagrees_is_not_a_continuation(server, tmp_path):
+    """The object changed between the attempts: the bytes already written are no use."""
+    payload = encode(BODY, encoding.GZIP)
+    server.spec = Spec(payload, content_encoding="gzip", drop_after=len(payload) // 3, range_total=len(payload) + 1)
+
+    output_file = str(tmp_path / "result.covjson")
+    with pytest.raises(helpers.PolytopeError):
+        manager()._download_to_file(get(server), output_file, append=False)
+
+
+@pytest.mark.parametrize("trailer", [b"\0" * 4, b"\n", b"junk"])
+def test_bytes_after_the_end_of_a_gzip_stream_fail_the_download(server, tmp_path, trailer):
+    """urllib3 ignores them, but the file written here has to account for every byte received."""
+    server.spec = Spec(encode(BODY, encoding.GZIP) + trailer, content_encoding="gzip")
+
+    output_file = str(tmp_path / "result.covjson")
+    with pytest.raises(helpers.PolytopeError, match="could not be decoded|no end marker"):
+        manager()._download_to_file(get(server), output_file, append=False)
+
+    assert len(server.received) == 1
+
+
+def test_zstd_is_not_advertised_without_a_decoder_for_the_result(monkeypatch):
+    monkeypatch.setattr(encoding, "zstd_decoder_available", lambda: False)
+
+    assert not encoding.zstd_available()
+
+
+@pytest.mark.parametrize("key,value", [("compression", "brotli"), ("decompress", "yes"), ("quiet", "maybe")])
+def test_set_config_validates_a_session_value(tmp_path, key, value):
+    client = Client(config_path=tmp_path / "config")
+
+    with pytest.raises(ValueError):
+        client.set_config(key, value)
+
+
+def test_set_config_canonicalises_a_session_value(tmp_path):
+    client = Client(config_path=tmp_path / "config")
+
+    client.set_config("decompress", "False")
+    client.set_config("compression", " GZIP ")
+
+    config = client.config.get()
+    assert config["decompress"] is False
+    assert config["compression"] == "gzip"
+
+
+def test_result_remembers_the_compression_it_resolved(monkeypatch, tmp_path):
+    """A later change of the configuration must not alter what its download asks for."""
+    client = Client(
+        config_path=tmp_path,
+        address="http://example.test",
+        insecure=True,
+        user_key="token",
+        quiet=True,
+        compression="gzip",
+    )
+    request_manager = client.request_manager
+
+    class Response:
+        status_code = requests.codes.accepted
+        headers = {"Location": "http://example.test/api/v1/requests/req-1"}
+        url = "http://example.test/api/v1/requests/req-1"
+
+        def json(self):
+            return {"message": "ok"}
+
+    monkeypatch.setattr(helpers, "try_request", lambda *args, **kwargs: (Response(), {"message": "ok"}))
+
+    results = request_manager.retrieve("ecmwf-mars", {"param": "t"}, asynchronous=True)
+    client.set_config("compression", "none")
+
+    assert results[0].compression == "gzip"
 
 
 @pytest.mark.parametrize("codec", [encoding.GZIP, encoding.ZSTD])

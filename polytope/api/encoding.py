@@ -72,16 +72,6 @@ def _import(name):
         return None
 
 
-def _urllib3_version():
-    """Return the installed urllib3 version as (major, minor), or () when unknown."""
-    urllib3 = _import("urllib3")
-    pieces = str(getattr(urllib3, "__version__", "")).split(".")[:2]
-    try:
-        return tuple(int(piece) for piece in pieces)
-    except ValueError:
-        return ()
-
-
 def zstd_hint():
     """How to give the installed urllib3 a zstd decoder."""
     if sys.version_info >= (3, 14):
@@ -132,8 +122,10 @@ def zstd_available():
     module could decode, and ``BaseHTTPResponse.CONTENT_DECODERS`` is the list
     urllib3 itself consults: ``HAS_ZSTD`` is absent on urllib3 2.0 and 2.1,
     which do decode zstd (through the 'zstandard' package), and on 1.26, which
-    does not.
+    does not. The decoder of this module is needed as well, for the result.
     """
+    if not zstd_decoder_available():
+        return False
     urllib3_response = _import("urllib3.response")
     if urllib3_response is None:
         return False
