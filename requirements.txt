@@ -1,12 +1,8 @@
-attrs==19.1.0
-certifi==2019.6.16
-chardet==3.0.4
-Click==7.0
-docstring-parser==0.3
-idna==2.8
-jsonschema==3.0.2
-pyrsistent==0.15.4
+Click
+requests
 PyYAML>=5.4
-requests==2.22.0
-six==1.12.0
-urllib3>=1.26.5
+jsonschema
+docstring-parser
+tqdm
+urllib3>=2.8.1
+backports.zstd>=1.0.0; python_version < "3.14"
