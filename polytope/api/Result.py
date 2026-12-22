@@ -63,7 +63,7 @@ class Result:
             append=filtered.get("append", self.append),
             decompress=filtered.get("decompress", self.decompress),
             compression=filtered.get("compression", self.compression),
-            **params
+            **params,
         )
 
     def describe(self):

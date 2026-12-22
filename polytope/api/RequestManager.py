@@ -552,14 +552,17 @@ class RequestManager:
         http_max_attempts = self._http_max_attempts
         new_attempt_period = self._new_attempt_period
 
-        with open(output_file, mode) as output_handler, tqdm(
-            total=content_length,
-            unit_scale=True,
-            unit_divisor=1024,
-            unit="B",
-            disable=self.config.get()["quiet"],
-            leave=False,
-        ) as pbar:
+        with (
+            open(output_file, mode) as output_handler,
+            tqdm(
+                total=content_length,
+                unit_scale=True,
+                unit_divisor=1024,
+                unit="B",
+                disable=self.config.get()["quiet"],
+                leave=False,
+            ) as pbar,
+        ):
             while True:
                 interruption = None
                 try:
