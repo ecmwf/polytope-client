@@ -50,16 +50,6 @@ DOWNLOAD_INTERRUPTIONS = (
     ConnectionError,
 )
 
-#: Media types the service delivers as a result file, and the extension each is saved with when the
-#: caller names no output file.  Media types absent from this map are refused, except
-#: ``application/octet-stream``, which the caller may also take as bytes.
-RESULT_FILE_EXTENSIONS = {
-    "application/prs.coverage+json": ".covjson",
-    "application/x-grib": ".grib",
-    # feature extraction with format: tensogram; .tgm is the extension tensogram's own tools use
-    "application/vnd.ecmwf.tensogram": ".tgm",
-}
-
 
 class RequestManager:
     # Download retry behaviour and read size (overridable, mainly for tests)
@@ -890,7 +880,7 @@ class RequestManager:
             e = helpers.BugError(situation=situation)
             e.description = "Content-Type header not found in the response"
             raise e
-        extension = RESULT_FILE_EXTENSIONS.get(content_type)
+        extension = helpers.RESULT_FILE_EXTENSIONS.get(content_type)
         if extension:
             if not output_file:
                 self._logger.info(

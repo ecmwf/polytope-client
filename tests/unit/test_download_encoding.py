@@ -1191,6 +1191,25 @@ def test_highly_compressible_body_is_written_identically(server, tmp_path, codec
 ###
 
 
+def test_retrieve_resumes_a_tensogram_result_whose_connection_dropped(server, tmp_path):
+    """A tensogram result is streamed and resumed like any other, never buffered as JSON."""
+    server.spec = Spec(BODY, content_type="application/vnd.ecmwf.tensogram", drop_after=len(BODY) // 3)
+
+    client = Client(
+        config_path=tmp_path / "config",
+        address="http://127.0.0.1:%d" % server.server_port,
+        insecure=True,
+        user_key="token",
+        quiet=True,
+    )
+    output_file = str(tmp_path / "result.tgm")
+    results = client.retrieve("ecmwf-mars", {"param": "t"}, output_file)
+
+    assert results == [output_file]
+    assert Path(output_file).read_bytes() == BODY
+    assert server.received[-1]["range"] == "bytes=%d-" % (len(BODY) // 3)
+
+
 @pytest.mark.parametrize("codec", CODECS)
 def test_retrieve_submits_and_downloads_an_encoded_result(server, tmp_path, codec):
     """Submit, poll and download through the public API, server and all."""

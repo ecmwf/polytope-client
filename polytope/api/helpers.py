@@ -243,9 +243,19 @@ def authenticated(method):
 # Header-related helper functions
 ###
 
+#: Media types the service delivers as a result file, and the extension each is saved with when the
+#: caller names no output file.  Media types absent from this map are refused, except
+#: ``application/octet-stream``, which the caller may also take as bytes.
+RESULT_FILE_EXTENSIONS = {
+    "application/prs.coverage+json": ".covjson",
+    "application/x-grib": ".grib",
+    # feature extraction with format: tensogram; .tgm is the extension tensogram's own tools use
+    "application/vnd.ecmwf.tensogram": ".tgm",
+}
+
 #: Content types of a request result. Their bodies are downloaded in a stream,
 #: never buffered or parsed as JSON by the response pre-processing.
-RESULT_CONTENT_TYPES = frozenset(["application/x-grib", "application/prs.coverage+json", "application/octet-stream"])
+RESULT_CONTENT_TYPES = frozenset(RESULT_FILE_EXTENSIONS) | {"application/octet-stream"}
 
 #: Advertised to every endpoint that does not set the header explicitly. The
 #: download path sets it from the 'compression' option instead.
