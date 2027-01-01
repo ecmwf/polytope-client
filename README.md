@@ -14,7 +14,7 @@ This repository contains the source code and documentation of a Polytope client 
 
 Install the Polytope client with python3 (>= 3.6) and pip as follows:
 ```bash
-python3 -m pip install --upgrade git+https://github.com/ecmwf-projects/polytope-client.git@master
+python3 -m pip install --upgrade git+https://github.com/ecmwf/polytope-client.git@main
 # make sure the installed polytope executable is added to your PATH if willing to use the CLI
 ```
 
